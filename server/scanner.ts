@@ -9,6 +9,7 @@ import { extendOandaHistory1m, loadBooks, loadOandaHistoryBooks, oandaConfigured
 import { findLatestHistoricalSetup, type HistoricalSetup } from "../src/mmxm/backscan";
 import { buildReplayBooks } from "../src/mmxm/replay";
 import { sendTelegram } from "./telegram";
+import { isTestAlert, type Mt5Context } from "./mt5";
 
 const DATA_DIR = path.resolve(process.cwd(), "data");
 const ALERT_FILE = path.join(DATA_DIR, "alerts.json");
@@ -20,9 +21,6 @@ export function liveChartLink(id: string): string {
   return "Live annotated chart: " + PUBLIC_URL + "/?alert=" + encodeURIComponent(id);
 }
 
-function isTestAlert(a: AlertRecord): boolean {
-  return a.telegram === "test" || a.id.startsWith("test-") || Boolean(a.testKind);
-}
 /** Only the newest alerts keep their (candle-heavy) chart snapshot, so alerts.json stays small. */
 const MAX_SNAPSHOTS = 60;
 
@@ -154,6 +152,20 @@ export async function runScan(): Promise<DashboardState> {
     scanning = false;
     if (state) state.scanning = false;
   }
+}
+
+/** Everything the read-only MT5 markup endpoint needs (live-merged alert snapshots, current scan, 1m feed). */
+export function getMt5Context(): Mt5Context {
+  return {
+    state,
+    alerts,
+    liveSnapshot: (id) => getAlertSnapshot(id, "live"),
+    candles1m: (pair) => {
+      const book = booksCache.find((b) => b.pair === pair);
+      return book?.source === "LIVE" ? (book.candles["1m"] ?? []) : [];
+    },
+    nowSec: Math.floor(Date.now() / 1000),
+  };
 }
 
 export function getState(): DashboardState | null {

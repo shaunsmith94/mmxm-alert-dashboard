@@ -186,6 +186,9 @@ export default function App() {
           >
             Send Test Telegram Alert
           </button>
+          <a className="btn" href="/api/mt5/MMXM_Dashboard_Markup.mq5" download="MMXM_Dashboard_Markup.mq5" title="Read-only MT5 Desktop chart-markup EA (no trading)">
+            MT5 Desktop (.mq5)
+          </a>
           <button className="btn" onClick={() => setPlaybook(true)}>
             Playbook
           </button>
