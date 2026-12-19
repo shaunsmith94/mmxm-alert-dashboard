@@ -211,6 +211,22 @@ const yieldLoop = () => new Promise<void>((resolve) => setImmediate(resolve));
  * setup. Starts with 5000 1m candles and pages up to 4 pages (20,000 1m candles) further back.
  * The CPU-heavy scan runs in short slices so the server keeps answering other requests.
  */
+interface HistoryProgress {
+  books: PairCandles[];
+  beforeSec: number | undefined;
+  candlesScanned: number;
+  earliestSec: number | null;
+  latestSec: number | null;
+  bestValid: Grade | null;
+  bestRejected: Grade | null;
+  pages: number;
+  updatedAt: number;
+}
+
+/** Progress of a backscan that hit the request time budget, so the next call resumes instead of restarting. */
+let historyProgress: HistoryProgress | null = null;
+const HISTORY_RESUME_MS = 20 * 60_000;
+
 export async function findRealHistoricalSetup(): Promise<{
   found: HistoricalSetup;
   candlesScanned: number;
@@ -219,22 +235,22 @@ export async function findRealHistoricalSetup(): Promise<{
   pages: number;
 }> {
   const deadline = Date.now() + HISTORY_BUDGET_MS;
-  let books: PairCandles[];
-  try {
-    books = await loadOandaHistoryBooks(["EUR/USD", "GBP/USD"], HISTORY_PAGE_1M);
-  } catch (err) {
-    throw new HistoricalTestError(
-      "Could not load real OANDA history: " + (err instanceof Error ? err.message : String(err)),
-    );
+  let prog: HistoryProgress;
+  if (historyProgress && Date.now() - historyProgress.updatedAt < HISTORY_RESUME_MS) {
+    prog = historyProgress;
+  } else {
+    historyProgress = null;
+    try {
+      const books = await loadOandaHistoryBooks(["EUR/USD", "GBP/USD"], HISTORY_PAGE_1M);
+      prog = { books, beforeSec: undefined, candlesScanned: 0, earliestSec: null, latestSec: null, bestValid: null, bestRejected: null, pages: 1, updatedAt: Date.now() };
+    } catch (err) {
+      throw new HistoricalTestError(
+        "Could not load real OANDA history: " + (err instanceof Error ? err.message : String(err)),
+      );
+    }
   }
-  let beforeSec: number | undefined;
-  let candlesScanned = 0;
-  let earliestSec: number | null = null;
-  let latestSec: number | null = null;
-  let bestValid: Grade | null = null;
-  let bestRejected: Grade | null = null;
+  const books = prog.books;
   const rank = (g: Grade | null) => (g === "A++" ? 3 : g === "A+" ? 2 : g === "A" ? 1 : 0);
-  let pages = 1;
   let timedOut = false;
 
   for (;;) {
@@ -245,25 +261,32 @@ export async function findRealHistoricalSetup(): Promise<{
         break;
       }
       const r = findLatestHistoricalSetup(books, "EUR/USD", HISTORY_GRADES, {
-        beforeSec,
+        beforeSec: prog.beforeSec,
         deadlineMs: Date.now() + HISTORY_SLICE_MS,
       });
-      candlesScanned += r.candlesScanned;
-      if (r.latestSec !== null && latestSec === null) latestSec = r.latestSec;
-      if (r.earliestSec !== null) earliestSec = r.earliestSec;
-      if (rank(r.bestValidGrade) > rank(bestValid)) bestValid = r.bestValidGrade;
-      if (rank(r.bestRejectedGrade) > rank(bestRejected)) bestRejected = r.bestRejectedGrade;
+      prog.candlesScanned += r.candlesScanned;
+      if (r.latestSec !== null && prog.latestSec === null) prog.latestSec = r.latestSec;
+      if (r.earliestSec !== null) prog.earliestSec = r.earliestSec;
+      if (rank(r.bestValidGrade) > rank(prog.bestValid)) prog.bestValid = r.bestValidGrade;
+      if (rank(r.bestRejectedGrade) > rank(prog.bestRejected)) prog.bestRejected = r.bestRejectedGrade;
       if (r.found) {
-        return { found: r.found, candlesScanned, earliestSec: earliestSec ?? r.found.atSec, latestSec: latestSec ?? r.found.atSec, pages };
+        historyProgress = null;
+        return {
+          found: r.found,
+          candlesScanned: prog.candlesScanned,
+          earliestSec: prog.earliestSec ?? r.found.atSec,
+          latestSec: prog.latestSec ?? r.found.atSec,
+          pages: prog.pages,
+        };
       }
       if (r.timedOut) {
-        beforeSec = r.earliestSec ?? beforeSec;
+        prog.beforeSec = r.earliestSec ?? prog.beforeSec;
         await yieldLoop();
         continue;
       }
       exhausted = true;
     }
-    if (timedOut || pages >= HISTORY_MAX_PAGES) break;
+    if (timedOut || prog.pages >= HISTORY_MAX_PAGES) break;
     let added = 0;
     try {
       added = await extendOandaHistory1m(books, HISTORY_PAGE_1M);
@@ -272,10 +295,14 @@ export async function findRealHistoricalSetup(): Promise<{
       break;
     }
     if (added <= 0) break;
-    pages++;
-    if (earliestSec !== null) beforeSec = earliestSec - 1;
+    prog.pages++;
+    if (prog.earliestSec !== null) prog.beforeSec = prog.earliestSec - 1;
   }
 
+  prog.updatedAt = Date.now();
+  // A timed-out scan keeps its place; a finished (exhausted) one does not.
+  historyProgress = timedOut ? prog : null;
+  const { earliestSec, latestSec, candlesScanned, pages, bestValid, bestRejected } = prog;
   const range =
     earliestSec !== null && latestSec !== null
       ? `${formatLondon(earliestSec)} → ${formatLondon(latestSec)}`
@@ -286,8 +313,8 @@ export async function findRealHistoricalSetup(): Promise<{
       ? `only RR-rejected plans seen (best grade ${bestRejected})`
       : "no valid setups at all";
   throw new HistoricalTestError(
-    `No A+/A++ EUR/USD setup found in real OANDA history scanned (${range}, ${candlesScanned} 1m candles over ${pages} page(s)${timedOut ? ", time budget reached" : ""}); ${best}.`,
-    { earliestSec, latestSec, candlesScanned, pages, timedOut, bestValidGrade: bestValid, bestRejectedGrade: bestRejected },
+    `No A+/A++ EUR/USD setup found in real OANDA history scanned (${range}, ${candlesScanned} 1m candles over ${pages} page(s)${timedOut ? ", time budget reached — call again to resume from here" : ""}); ${best}.`,
+    { earliestSec, latestSec, candlesScanned, pages, timedOut, resumable: timedOut, bestValidGrade: bestValid, bestRejectedGrade: bestRejected },
   );
 }
 
