@@ -83,6 +83,8 @@ export default function App() {
   const [sessionFilter, setSessionFilter] = useState<"all" | Session>("all");
   const [cisdFilter, setCisdFilter] = useState<CisdFilter>("both");
   const chartSection = useRef<HTMLElement>(null);
+  // /?alert=<id> (Telegram link) opens that alert's live annotated chart in Alert history.
+  const deepLinkId = useMemo(() => new URLSearchParams(window.location.search).get("alert"), []);
 
   const load = async () => {
     try {
@@ -284,7 +286,7 @@ export default function App() {
 
       <section className="section">
         <h2>Alert history</h2>
-        <AlertHistory alerts={state?.alerts ?? []} />
+        <AlertHistory alerts={state?.alerts ?? []} deepLinkId={deepLinkId} />
       </section>
 
       {playbook && (

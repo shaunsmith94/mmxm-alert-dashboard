@@ -4,8 +4,15 @@ import { aggregate, TF_MINUTES } from "../src/mmxm/candles";
 import { buildReplayBooks } from "../src/mmxm/replay";
 import { TIMEFRAMES } from "../src/mmxm/types";
 import { expectValidPlan } from "./invariants";
-import { buildAlertSnapshot, buildReasons, SNAPSHOT_MAX_BARS } from "../src/mmxm/snapshot";
-import type { Pair, TradePlan } from "../src/mmxm/types";
+import {
+  buildAlertSnapshot,
+  buildReasons,
+  computeTradeProgress,
+  LIVE_MAX_POST_BARS,
+  mergeLiveCandlesIntoSnapshot,
+  SNAPSHOT_MAX_BARS,
+} from "../src/mmxm/snapshot";
+import type { AlertSnapshot, Candle, Direction, Pair, TradePlan } from "../src/mmxm/types";
 
 const now = Date.UTC(2026, 11, 18, 16, 0, 0) / 1000;
 const replay = buildReplayBooks(now);
@@ -301,5 +308,217 @@ describe("alert snapshot on a real replay setup", () => {
     const reasons = buildReasons(legacy as TradePlan);
     expect(reasons.length).toBeGreaterThanOrEqual(5);
     expect(reasons.some((r) => r.title.includes("Targets"))).toBe(true);
+  });
+});
+
+
+// ---------------------------------------------------------------------------------------------
+// Live annotated chart: merge post-alert candles, dynamic 50% EQ pullback, trade status tracking
+// ---------------------------------------------------------------------------------------------
+describe("live alert chart", () => {
+  const T0 = Date.UTC(2026, 11, 18, 9, 0, 0) / 1000;
+  const bar = (i: number, o: number, h: number, l: number, c: number): Candle => ({ time: T0 + i * 60, open: o, high: h, low: l, close: c, volume: 1 });
+  /** Flat candle at a price (never touches any level unless the price does). */
+  const flat = (i: number, p: number): Candle => bar(i, p, p + 0.00005, p - 0.00005, p);
+  const ALERT_I = 29;
+  const live = { isLiveAlert: true, marketOpen: true, nowSec: T0 + 10_000 };
+
+  /** BUY: entry 1.0800–1.0805, SL 1.0790, TP1 1.0830, TP2 1.0860, leg 50% EQ 1.0815 (alert fired awaiting pullback). */
+  function buySnapshot(direction: Direction = "buy"): AlertSnapshot {
+    const sgn = direction === "buy" ? 1 : -1;
+    const at = (d: number) => 1.08 + sgn * d; // distance from the entry zone in price terms
+    const candles = Array.from({ length: ALERT_I + 1 }, (_, i) => flat(i, at(0.002)));
+    const lv = (key: AlertSnapshot["levels"][number]["key"], label: string, price: number, scope?: "leg") => ({ key, label, price, ...(scope ? { scope } : {}) });
+    const lo = Math.min(at(0), at(0.0005));
+    const hi = Math.max(at(0), at(0.0005));
+    return {
+      version: 1,
+      capturedAt: T0 + ALERT_I * 60,
+      pair: "EUR/USD",
+      direction,
+      timeframe: "1m",
+      htfContext: [],
+      candles,
+      markers: [
+        { n: 1, role: "sweep", label: "Liquidity sweep", detail: "d", time: T0 + 5 * 60, price: at(0.001), position: direction === "buy" ? "below" : "above", onChart: true },
+        { n: 2, role: "cisd", label: "CISD trigger", detail: "d", time: T0 + 10 * 60, price: at(0.002), position: direction === "buy" ? "above" : "below", onChart: true },
+        { n: 3, role: "entry", label: "Alert candle", detail: "d", time: T0 + ALERT_I * 60, price: at(0.002), position: direction === "buy" ? "above" : "below", onChart: true },
+      ],
+      levels: [
+        lv("entry_high", "Entry zone high", hi),
+        lv("entry_low", "Entry zone low", lo),
+        lv("sl", "Protected SL", at(-0.001)),
+        lv("partial", "Partial TP", at(0.003)),
+        lv("runner", "DOL runner TP", at(0.006)),
+        lv("eq", "Current-leg 50% EQ", at(0.0015), "leg"),
+      ],
+      zones: [{ key: "entry_fvg", label: "Entry FVG", top: hi, bottom: lo, startTime: T0 + 12 * 60, endTime: T0 + ALERT_I * 60 }],
+      validations: [{ key: "eq", ok: false, label: "Current-leg 50% EQ 1.08150 · awaiting pullback", detail: "no pullback yet" }],
+      reasons: [],
+    };
+  }
+  const after = (i: number) => ALERT_I + i; // i-th candle after the alert
+
+  it("merges only newer candles, sorted and de-duplicated, without losing trigger markers or mutating the stored snapshot", () => {
+    const snap = buySnapshot();
+    const before = JSON.stringify(snap);
+    const feed = [
+      flat(after(3), 1.082),
+      flat(after(1), 1.082),
+      flat(after(2), 1.082),
+      flat(after(2), 1.0821), // duplicate time: last one wins, never twice
+      flat(5, 1.0), // older than the alert: ignored
+      flat(ALERT_I, 1.0), // the alert candle itself: ignored
+      { ...flat(after(4), 1.082), high: Number.NaN },
+    ];
+    const merged = mergeLiveCandlesIntoSnapshot(snap, feed, live);
+    expect(JSON.stringify(snap)).toBe(before);
+    expect(merged.mode).toBe("live");
+    expect(merged.candles.slice(0, ALERT_I + 1)).toEqual(snap.candles);
+    const post = merged.candles.slice(ALERT_I + 1);
+    expect(post.map((c) => c.time)).toEqual([T0 + after(1) * 60, T0 + after(2) * 60, T0 + after(3) * 60, T0 + after(4) * 60]);
+    expect(new Set(merged.candles.map((c) => c.time)).size).toBe(merged.candles.length);
+    expect(merged.barsAfterAlert).toBe(4);
+    expect(merged.alertCandleTime).toBe(T0 + ALERT_I * 60);
+    expect(merged.isLive).toBe(true);
+    expect(merged.liveUpdatedAt).toBe(live.nowSec);
+    // Trigger markers are all still there, numbered and on the chart.
+    expect(merged.markers.slice(0, 3)).toEqual(snap.markers);
+    expect(merged.levels).toEqual(snap.levels);
+  });
+
+  it("caps the drawn post-alert bars, flags closed markets as not live and leaves test alerts frozen", () => {
+    const snap = buySnapshot();
+    const feed = Array.from({ length: LIVE_MAX_POST_BARS + 60 }, (_, i) => flat(after(i + 1), 1.082));
+    const merged = mergeLiveCandlesIntoSnapshot(snap, feed, live);
+    expect(merged.candles.length).toBe(snap.candles.length + LIVE_MAX_POST_BARS);
+    expect(merged.barsAfterAlert).toBe(LIVE_MAX_POST_BARS + 60);
+
+    const closed = mergeLiveCandlesIntoSnapshot(snap, feed.slice(0, 3), { ...live, marketOpen: false });
+    expect(closed.mode).toBe("live");
+    expect(closed.isLive).toBe(false);
+    expect(closed.candles.length).toBe(snap.candles.length + 3);
+
+    // mode=snapshot equivalent for alerts that must never be merged (manual / historical test alerts).
+    const frozen = mergeLiveCandlesIntoSnapshot(snap, feed, { ...live, isLiveAlert: false });
+    expect(frozen.mode).toBe("snapshot");
+    expect(frozen.isLive).toBe(false);
+    expect(frozen.candles).toEqual(snap.candles);
+    expect(frozen.tradeStatus).toBeUndefined();
+    // The stored (At alert) snapshot has no live fields at all.
+    expect(snap.mode).toBeUndefined();
+    expect(snap.tradeStatus).toBeUndefined();
+  });
+
+  for (const direction of ["buy", "sell"] as const) {
+    const sgn = direction === "buy" ? 1 : -1;
+    const px = (d: number) => 1.08 + sgn * d;
+    // Wick towards the entry zone from the far side (BUY: dips, SELL: spikes).
+    const wick = (i: number, reach: number): Candle =>
+      direction === "buy" ? bar(i, px(0.002), px(0.002) + 0.00005, reach, px(0.002)) : bar(i, px(0.002), reach, px(0.002) - 0.00005, px(0.002));
+
+    it("detects the current-leg 50% EQ pullback after the alert (" + direction + ")", () => {
+      const snap = buySnapshot(direction);
+      expect(snap.markers.some((m) => m.role === "eq")).toBe(false);
+      // Price stays above the EQ: still awaiting.
+      const none = mergeLiveCandlesIntoSnapshot(snap, [flat(after(1), px(0.002)), flat(after(2), px(0.0018))], live);
+      expect(none.markers.some((m) => m.role === "eq")).toBe(false);
+      expect(none.validations!.find((v) => v.key === "eq")!.ok).toBe(false);
+      expect(none.validations!.find((v) => v.key === "eq")!.label).toContain("awaiting pullback");
+
+      // A later candle retraces to the 50% EQ (1.0815 for BUY).
+      const pullbackCandle = wick(after(3), px(0.0015));
+      const merged = mergeLiveCandlesIntoSnapshot(snap, [flat(after(1), px(0.002)), flat(after(2), px(0.0018)), pullbackCandle, flat(after(4), px(0.0019))], live);
+      const eq = merged.markers.filter((m) => m.role === "eq");
+      expect(eq).toHaveLength(1);
+      expect(eq[0].time).toBe(pullbackCandle.time);
+      expect(eq[0].onChart).toBe(true);
+      expect(eq[0].position).toBe(direction === "buy" ? "below" : "above");
+      expect(eq[0].n).toBe(snap.markers.length + 1);
+      const v = merged.validations!.find((x) => x.key === "eq")!;
+      expect(v.ok).toBe(true);
+      expect(v.label).toContain("pullback ✓");
+      expect(v.label).not.toContain("awaiting");
+      expect(merged.validations!.filter((x) => x.key === "eq")).toHaveLength(1);
+      // Original trigger markers untouched; numbering stays consecutive.
+      expect(merged.markers.map((m) => m.n)).toEqual(merged.markers.map((_, i) => i + 1));
+    });
+
+    it("progresses awaiting_entry -> in_trade -> tp1_hit -> tp2_hit (" + direction + ")", () => {
+      const snap = buySnapshot(direction);
+      const status = (extra: Candle[]) => mergeLiveCandlesIntoSnapshot(snap, extra, live).tradeStatus!;
+      const wait = flat(after(1), px(0.002));
+      expect(status([]).state).toBe("awaiting_entry");
+      expect(status([wait]).label).toBe("Awaiting entry / pullback");
+
+      // Tag the entry zone with a candle that closes back with the trade (bullish for BUY / bearish for SELL).
+      const tag: Candle = direction === "buy" ? bar(after(2), px(0.0006), px(0.0008), px(0.0002), px(0.0007)) : bar(after(2), px(0.0006), px(0.0002), px(0.0008), px(0.0007));
+      // ...but closing against the trade means targets are not counted on the entry candle itself.
+      const inTrade = status([wait, tag]);
+      expect(inTrade.state).toBe("in_trade");
+      expect(inTrade.label).toBe("In trade — active");
+      expect(inTrade.entryHitAt).toBe(tag.time);
+      const merged = mergeLiveCandlesIntoSnapshot(snap, [wait, tag], live);
+      expect(merged.markers.find((m) => m.label === "Entry filled")).toBeTruthy();
+
+      const tp1 = wick(after(3), px(0.003));
+      const tp1Candle: Candle = direction === "buy" ? { ...tp1, low: px(0.0012), high: px(0.0031), close: px(0.0029), open: px(0.0012) } : { ...tp1, high: px(0.0012), low: px(0.0031), close: px(0.0029), open: px(0.0012) };
+      const s1 = status([wait, tag, tp1Candle]);
+      expect(s1.state).toBe("tp1_hit");
+      expect(s1.label).toBe("TP1 hit — runner active");
+      expect(s1.tp1HitAt).toBe(tp1Candle.time);
+
+      const tp2Candle: Candle = direction === "buy" ? bar(after(4), px(0.003), px(0.0062), px(0.0029), px(0.006)) : bar(after(4), px(0.003), px(0.0029), px(0.0062), px(0.006));
+      const s2 = mergeLiveCandlesIntoSnapshot(snap, [wait, tag, tp1Candle, tp2Candle], live);
+      expect(s2.tradeStatus!.state).toBe("tp2_hit");
+      expect(s2.tradeStatus!.label).toBe("TP2 DOL hit");
+      expect(s2.tradeStatus!.outcomeAt).toBe(tp2Candle.time);
+      expect(s2.tradeStatus!.outcomePrice).toBeCloseTo(px(0.006), 8);
+      const labels = s2.markers.filter((m) => m.role === "outcome").map((m) => m.label);
+      expect(labels).toEqual(["Entry filled", "TP1 hit", "TP2 DOL hit"]);
+    });
+
+    it("reports sl_hit after entry and conservatively treats SL + target on one candle as a stop (" + direction + ")", () => {
+      const snap = buySnapshot(direction);
+      const tag: Candle = direction === "buy" ? bar(after(1), px(0.0006), px(0.0008), px(0.0002), px(0.0007)) : bar(after(1), px(0.0006), px(0.0002), px(0.0008), px(0.0007));
+      const slCandle: Candle = direction === "buy" ? bar(after(2), px(0.0004), px(0.0005), px(-0.0011), px(-0.0008)) : bar(after(2), px(0.0004), px(-0.0011), px(0.0005), px(-0.0008));
+      const m = mergeLiveCandlesIntoSnapshot(snap, [tag, slCandle], live);
+      expect(m.tradeStatus!.state).toBe("sl_hit");
+      expect(m.tradeStatus!.label).toBe("SL hit");
+      expect(m.tradeStatus!.outcomeAt).toBe(slCandle.time);
+      expect(m.tradeStatus!.outcomePrice).toBeCloseTo(px(-0.001), 8);
+      expect(m.markers.filter((x) => x.role === "outcome").map((x) => x.label)).toEqual(["Entry filled", "SL hit"]);
+
+      // Candle that spans both the stop and TP1 after entry: stop first.
+      const wild: Candle = direction === "buy" ? bar(after(2), px(0.002), px(0.0035), px(-0.0012), px(0.001)) : bar(after(2), px(0.002), px(-0.0012), px(0.0035), px(0.001));
+      expect(mergeLiveCandlesIntoSnapshot(snap, [tag, wild], live).tradeStatus!.state).toBe("sl_hit");
+    });
+
+    it("invalidates when the SL level trades before the entry zone is tagged cleanly (" + direction + ")", () => {
+      const snap = buySnapshot(direction);
+      const plan = {
+        direction,
+        entryLow: snap.levels.find((l) => l.key === "entry_low")!.price,
+        entryHigh: snap.levels.find((l) => l.key === "entry_high")!.price,
+        stop: snap.levels.find((l) => l.key === "sl")!.price,
+        partial: snap.levels.find((l) => l.key === "partial")!.price,
+        dol: snap.levels.find((l) => l.key === "runner")!.price,
+      };
+      const crash: Candle = direction === "buy" ? bar(after(1), px(0.002), px(0.002), px(-0.0012), px(-0.001)) : bar(after(1), px(0.002), px(-0.0012), px(0.002), px(-0.001));
+      const p = computeTradeProgress("EUR/USD", plan, [crash]);
+      expect(p.status.state).toBe("invalidated");
+      expect(p.status.outcomeAt).toBe(crash.time);
+      expect(p.events.map((e) => e.kind)).toEqual(["invalidated"]);
+      expect(mergeLiveCandlesIntoSnapshot(snap, [crash], live).tradeStatus!.state).toBe("invalidated");
+    });
+  }
+
+  it("extends the entry FVG box until price tags it", () => {
+    const snap = buySnapshot();
+    const tag = bar(after(3), 1.0806, 1.0808, 1.0802, 1.0807);
+    const m = mergeLiveCandlesIntoSnapshot(snap, [flat(after(1), 1.082), flat(after(2), 1.082), tag, flat(after(4), 1.0809)], live);
+    expect(m.zones.find((z) => z.key === "entry_fvg")!.endTime).toBe(tag.time);
+    const waiting = mergeLiveCandlesIntoSnapshot(snap, [flat(after(1), 1.082), flat(after(2), 1.082)], live);
+    expect(waiting.zones.find((z) => z.key === "entry_fvg")!.endTime).toBe(T0 + after(2) * 60);
   });
 });

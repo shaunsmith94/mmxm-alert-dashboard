@@ -218,7 +218,7 @@ export interface TradePlan {
   trigger?: TradeTrigger;
 }
 
-export type MarkerRole = "sweep" | "smt" | "eq" | "delivery_series" | "cisd" | "displacement" | "fvg_inversion" | "entry";
+export type MarkerRole = "sweep" | "smt" | "eq" | "delivery_series" | "cisd" | "displacement" | "fvg_inversion" | "entry" | "outcome";
 
 export interface SnapshotMarker {
   /** 1-based number shown on the chart and in the legend. */
@@ -264,6 +264,23 @@ export interface SnapshotValidation {
   detail: string;
 }
 
+export type TradeStatusKey = "awaiting_entry" | "invalidated" | "in_trade" | "tp1_hit" | "tp2_hit" | "sl_hit";
+
+/** Live progress of the alerted trade, derived from the 1m candles printed after the alert. */
+export interface TradeStatus {
+  state: TradeStatusKey;
+  /** Short pill text, e.g. "In trade — active". */
+  label: string;
+  /** One-line explanation with time & price where relevant. */
+  detail: string;
+  /** Unix sec of the first post-alert candle that traded into the entry zone. */
+  entryHitAt?: number;
+  tp1HitAt?: number;
+  /** Time/price of the terminal event (SL hit, TP2 hit, or invalidation). */
+  outcomeAt?: number;
+  outcomePrice?: number;
+}
+
 /** Chart + annotation snapshot captured at the moment a verified setup alerts. */
 export interface AlertSnapshot {
   version: 1;
@@ -281,6 +298,18 @@ export interface AlertSnapshot {
   levels: SnapshotLevel[];
   zones: SnapshotZone[];
   reasons: SnapshotReason[];
+  /** "live": newer 1m candles merged after the alert; "snapshot": frozen at alert time. Absent on stored snapshots. */
+  mode?: "live" | "snapshot";
+  /** True while the alert's market is open and live post-alert candles are streaming in. */
+  isLive?: boolean;
+  /** Unix sec the live view was computed. */
+  liveUpdatedAt?: number;
+  /** Number of 1m candles printed after the alert candle (all of them, even if the chart caps what it draws). */
+  barsAfterAlert?: number;
+  /** Time of the alert candle (last stored snapshot candle). */
+  alertCandleTime?: number;
+  /** Live trade outcome tracker (live mode on real alerts only). */
+  tradeStatus?: TradeStatus;
 }
 
 export interface PairScan {

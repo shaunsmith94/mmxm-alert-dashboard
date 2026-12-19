@@ -19,6 +19,7 @@ import type {
   Swing,
   TimeframeState,
   TradePlan,
+  TradeStatus,
   TradeTrigger,
 } from "./types";
 
@@ -552,5 +553,275 @@ export function buildAlertSnapshot(
     levels,
     zones,
     reasons: buildReasons(plan),
+  };
+}
+
+
+// ---------------------------------------------------------------------------------------------
+// Live view: merge the 1m candles printed after the alert into the stored snapshot, detect the
+// current-leg 50% EQ pullback as it happens and track the trade (entry / SL / TP1 / TP2).
+// ---------------------------------------------------------------------------------------------
+
+/** Most post-alert 1m bars drawn on the live chart (keeps it crisp and fast; ~4 hours). */
+export const LIVE_MAX_POST_BARS = 240;
+
+export interface LiveStatus {
+  /** A real alert (not a manual test alert). Only real alerts are merged with live candles and tracked. */
+  isLiveAlert: boolean;
+  /** pair.marketOpen from the scanner. */
+  marketOpen: boolean;
+  /** Unix sec the live view is computed at. */
+  nowSec: number;
+}
+
+export interface TradeEvent {
+  kind: "entry" | "tp1" | "tp2" | "sl" | "invalidated";
+  time: number;
+  price: number;
+}
+
+export interface TradeProgress {
+  status: TradeStatus;
+  events: TradeEvent[];
+}
+
+interface PlanLevels {
+  direction: Direction;
+  entryLow: number;
+  entryHigh: number;
+  stop: number;
+  partial: number;
+  dol: number;
+}
+
+function planLevelsOf(snapshot: AlertSnapshot): PlanLevels | null {
+  const get = (key: SnapshotLevel["key"]) => snapshot.levels.find((l) => l.key === key)?.price;
+  const entryLow = get("entry_low");
+  const entryHigh = get("entry_high");
+  const stop = get("sl");
+  const partial = get("partial");
+  const dol = get("runner");
+  if ([entryLow, entryHigh, stop, partial, dol].some((v) => v === undefined)) return null;
+  return {
+    direction: snapshot.direction,
+    entryLow: entryLow as number,
+    entryHigh: entryHigh as number,
+    stop: stop as number,
+    partial: partial as number,
+    dol: dol as number,
+  };
+}
+
+/**
+ * Walk the candles printed after the alert candle (oldest first) against the plan's levels.
+ * Conservative: when one candle reaches both the stop and a target, the stop is assumed first, and
+ * a candle that merely taps the entry zone only counts a target if it closed in the trade's direction.
+ */
+export function computeTradeProgress(pair: Pair, plan: PlanLevels, post: Candle[]): TradeProgress {
+  const buy = plan.direction === "buy";
+  const f = (v: number) => formatPrice(pair, v);
+  const events: TradeEvent[] = [];
+  let entryAt: number | null = null;
+  let tp1At: number | null = null;
+  const slHit = (c: Candle) => (buy ? c.low <= plan.stop : c.high >= plan.stop);
+  const tp2Hit = (c: Candle) => (buy ? c.high >= plan.dol : c.low <= plan.dol);
+  const tp1Hit = (c: Candle) => (buy ? c.high >= plan.partial : c.low <= plan.partial);
+
+  for (const c of post) {
+    let targetsAllowed = true;
+    if (entryAt === null) {
+      if (slHit(c)) {
+        events.push({ kind: "invalidated", time: c.time, price: plan.stop });
+        return {
+          events,
+          status: {
+            state: "invalidated",
+            label: "Invalidated — SL level traded before entry",
+            detail: "Price traded through the protected SL " + f(plan.stop) + " at " + londonStamp(c.time) + " London before a clean entry — setup invalidated.",
+            outcomeAt: c.time,
+            outcomePrice: plan.stop,
+          },
+        };
+      }
+      const touched = buy ? c.low <= plan.entryHigh : c.high >= plan.entryLow;
+      if (!touched) continue;
+      entryAt = c.time;
+      events.push({ kind: "entry", time: c.time, price: buy ? Math.min(plan.entryHigh, c.high) : Math.max(plan.entryLow, c.low) });
+      // Order inside the entry candle is unknown: only count targets when it closed with the trade.
+      targetsAllowed = buy ? c.close > c.open : c.close < c.open;
+      if (!targetsAllowed) continue;
+    } else if (slHit(c)) {
+      events.push({ kind: "sl", time: c.time, price: plan.stop });
+      return {
+        events,
+        status: {
+          state: "sl_hit",
+          label: "SL hit",
+          detail: "Protected SL " + f(plan.stop) + " hit at " + londonStamp(c.time) + " London" + (tp1At !== null ? " (after TP1)" : "") + ".",
+          entryHitAt: entryAt,
+          ...(tp1At !== null ? { tp1HitAt: tp1At } : {}),
+          outcomeAt: c.time,
+          outcomePrice: plan.stop,
+        },
+      };
+    }
+    if (tp2Hit(c)) {
+      if (tp1At === null) {
+        tp1At = c.time;
+        events.push({ kind: "tp1", time: c.time, price: plan.partial });
+      }
+      events.push({ kind: "tp2", time: c.time, price: plan.dol });
+      return {
+        events,
+        status: {
+          state: "tp2_hit",
+          label: "TP2 DOL hit",
+          detail: "DOL runner " + f(plan.dol) + " hit at " + londonStamp(c.time) + " London.",
+          entryHitAt: entryAt,
+          tp1HitAt: tp1At,
+          outcomeAt: c.time,
+          outcomePrice: plan.dol,
+        },
+      };
+    }
+    if (tp1At === null && tp1Hit(c)) {
+      tp1At = c.time;
+      events.push({ kind: "tp1", time: c.time, price: plan.partial });
+    }
+  }
+
+  if (entryAt === null) {
+    return {
+      events,
+      status: {
+        state: "awaiting_entry",
+        label: "Awaiting entry / pullback",
+        detail: "Price has not yet traded into the entry zone " + f(plan.entryLow) + "–" + f(plan.entryHigh) + ".",
+      },
+    };
+  }
+  if (tp1At !== null) {
+    return {
+      events,
+      status: {
+        state: "tp1_hit",
+        label: "TP1 hit — runner active",
+        detail: "TP1 " + f(plan.partial) + " hit at " + londonStamp(tp1At) + " London; runner targets " + f(plan.dol) + ".",
+        entryHitAt: entryAt,
+        tp1HitAt: tp1At,
+        outcomeAt: tp1At,
+        outcomePrice: plan.partial,
+      },
+    };
+  }
+  return {
+    events,
+    status: {
+      state: "in_trade",
+      label: "In trade — active",
+      detail: "Entry zone tagged at " + londonStamp(entryAt) + " London; stop " + f(plan.stop) + ", TP1 " + f(plan.partial) + ".",
+      entryHitAt: entryAt,
+    },
+  };
+}
+
+/**
+ * Merge newer 1m candles into an alert's stored snapshot for the live annotated chart.
+ * Never mutates the stored snapshot. Real alerts only: manual test alerts are returned frozen.
+ */
+export function mergeLiveCandlesIntoSnapshot(
+  snapshot: AlertSnapshot,
+  live1mCandles: Candle[],
+  liveStatus: LiveStatus,
+): AlertSnapshot {
+  const stored = sanitizeCandles(snapshot.candles);
+  const alertCandleTime = stored.length ? stored[stored.length - 1].time : 0;
+  if (!liveStatus.isLiveAlert || stored.length === 0) {
+    return { ...snapshot, mode: "snapshot", isLive: false, alertCandleTime };
+  }
+  const post = sanitizeCandles(live1mCandles).filter((c) => c.time > alertCandleTime);
+  const shown = post.slice(0, LIVE_MAX_POST_BARS);
+  const candles = [...stored, ...shown];
+  const shownTimes = new Set(candles.map((c) => c.time));
+  const buy = snapshot.direction === "buy";
+  const f = (v: number) => formatPrice(snapshot.pair, v);
+
+  const markers: SnapshotMarker[] = snapshot.markers.map((m) => ({ ...m }));
+  const validations: SnapshotValidation[] = (snapshot.validations ?? []).map((v) => ({ ...v }));
+  const addMarker = (m: Omit<SnapshotMarker, "n" | "onChart">) =>
+    markers.push({ ...m, n: markers.length + 1, onChart: shownTimes.has(m.time) });
+
+  // 1) Current-leg 50% EQ pullback that happened after the alert fired.
+  const legEq = snapshot.levels.find((l) => l.key === "eq" && l.scope === "leg");
+  const eqValidation = validations.find((v) => v.key === "eq");
+  if (legEq && !markers.some((m) => m.role === "eq") && !(eqValidation && eqValidation.ok)) {
+    const pb = post.find((c) => (buy ? c.low <= legEq.price : c.high >= legEq.price));
+    if (pb) {
+      const price = buy ? pb.low : pb.high;
+      addMarker({
+        role: "eq",
+        label: "Current-leg 50% EQ pullback (" + (buy ? "discount" : "premium") + ")",
+        detail:
+          "LIVE: after the alert the " + londonStamp(pb.time) + " London candle retraced to " + f(price) + ", through the current leg's 50% EQ " + f(legEq.price) +
+          " into the " + (buy ? "discount" : "premium") + " half — pullback validated.",
+        time: pb.time,
+        price,
+        position: buy ? "below" : "above",
+      });
+      const updated: SnapshotValidation = {
+        key: "eq",
+        ok: true,
+        label: "Current-leg 50% EQ " + f(legEq.price) + " · pullback ✓",
+        detail:
+          "The alert fired while awaiting the pullback. Live update: the " + londonStamp(pb.time) + " London candle retraced to " + f(price) +
+          ", through the 50% EQ " + f(legEq.price) + " into the " + (buy ? "discount" : "premium") + " half of the current leg.",
+      };
+      if (eqValidation) Object.assign(eqValidation, updated);
+      else validations.push(updated);
+    }
+  }
+
+  // 2) Trade progress and its outcome markers.
+  const plan = planLevelsOf(snapshot);
+  let tradeStatus: TradeStatus | undefined;
+  if (plan) {
+    const progress = computeTradeProgress(snapshot.pair, plan, post);
+    tradeStatus = progress.status;
+    for (const ev of progress.events) {
+      const label =
+        ev.kind === "entry" ? "Entry filled" : ev.kind === "tp1" ? "TP1 hit" : ev.kind === "tp2" ? "TP2 DOL hit" : ev.kind === "sl" ? "SL hit" : "Invalidated (SL before entry)";
+      const detail =
+        ev.kind === "entry"
+          ? "Price traded into the entry zone " + f(plan.entryLow) + "–" + f(plan.entryHigh) + " at " + londonStamp(ev.time) + " London."
+          : label + " at " + f(ev.price) + " — " + londonStamp(ev.time) + " London.";
+      const bad = ev.kind === "sl" || ev.kind === "invalidated";
+      addMarker({
+        role: "outcome",
+        label,
+        detail,
+        time: ev.time,
+        price: ev.price,
+        position: ev.kind === "entry" ? (buy ? "below" : "above") : bad ? (buy ? "below" : "above") : buy ? "above" : "below",
+      });
+    }
+  }
+
+  // The entry FVG box keeps extending to the right until price tags it (or to the latest candle).
+  const lastTime = candles[candles.length - 1].time;
+  const zoneEnd = Math.min(tradeStatus?.entryHitAt ?? lastTime, lastTime);
+  const zones = snapshot.zones.map((z) => (z.key === "entry_fvg" ? { ...z, endTime: Math.max(z.endTime, zoneEnd) } : { ...z }));
+
+  return {
+    ...snapshot,
+    mode: "live",
+    candles,
+    markers,
+    zones,
+    validations,
+    isLive: liveStatus.marketOpen === true,
+    liveUpdatedAt: liveStatus.nowSec,
+    barsAfterAlert: post.length,
+    alertCandleTime,
+    ...(tradeStatus ? { tradeStatus } : {}),
   };
 }

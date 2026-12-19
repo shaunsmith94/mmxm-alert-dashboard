@@ -24,8 +24,8 @@ export async function sendTestTelegram(): Promise<{ telegram: string; message: s
   return res.json();
 }
 
-export async function fetchAlertSnapshot(id: string): Promise<AlertSnapshot> {
-  const res = await fetch("/api/alerts/snapshot?id=" + encodeURIComponent(id));
+export async function fetchAlertSnapshot(id: string, mode: "live" | "snapshot" = "live"): Promise<AlertSnapshot> {
+  const res = await fetch("/api/alerts/snapshot?id=" + encodeURIComponent(id) + "&mode=" + mode);
   if (!res.ok) throw new Error("Snapshot unavailable");
   return res.json();
 }

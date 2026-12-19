@@ -2,7 +2,7 @@ import fs from "node:fs";
 import path from "node:path";
 import { formatPlan, scanMarket, type PairCandles } from "../src/mmxm/engine";
 import { sanitizeCandles } from "../src/mmxm/candles";
-import { buildAlertSnapshot } from "../src/mmxm/snapshot";
+import { buildAlertSnapshot, mergeLiveCandlesIntoSnapshot } from "../src/mmxm/snapshot";
 import { formatLondon, sessionAt } from "../src/mmxm/sessions";
 import type { AlertRecord, AlertSnapshot, Candle, ChartPayload, DashboardState, Grade, Pair, Timeframe, TradePlan } from "../src/mmxm/types";
 import { extendOandaHistory1m, loadBooks, loadOandaHistoryBooks, oandaConfigured, telegramConfigured } from "./feeds";
@@ -13,6 +13,16 @@ import { sendTelegram } from "./telegram";
 const DATA_DIR = path.resolve(process.cwd(), "data");
 const ALERT_FILE = path.join(DATA_DIR, "alerts.json");
 const MAX_ALERTS = 200;
+const PUBLIC_URL = (process.env.PUBLIC_URL || "https://mmxm-alert-dashboard.onrender.com").replace(/\/$/, "");
+
+/** Direct link that opens the alert's live annotated chart on the dashboard. */
+export function liveChartLink(id: string): string {
+  return "Live annotated chart: " + PUBLIC_URL + "/?alert=" + encodeURIComponent(id);
+}
+
+function isTestAlert(a: AlertRecord): boolean {
+  return a.telegram === "test" || a.id.startsWith("test-") || Boolean(a.testKind);
+}
 /** Only the newest alerts keep their (candle-heavy) chart snapshot, so alerts.json stays small. */
 const MAX_SNAPSHOTS = 60;
 
@@ -63,8 +73,20 @@ function publicAlerts(): AlertRecord[] {
     });
 }
 
-export function getAlertSnapshot(id: string): AlertSnapshot | null {
-  return alerts.find((a) => a.id === id)?.snapshot ?? null;
+export function getAlertSnapshot(id: string, mode: "live" | "snapshot" = "live"): AlertSnapshot | null {
+  const alert = alerts.find((a) => a.id === id);
+  const stored = alert?.snapshot;
+  if (!alert || !stored) return null;
+  if (mode === "snapshot") return { ...stored, mode: "snapshot", isLive: false };
+  // Live view: merge the 1m candles printed since the alert (LIVE feed only, never demo candles).
+  const book = booksCache.find((b) => b.pair === alert.pair);
+  const scan = state?.pairs.find((p) => p.pair === alert.pair);
+  const liveFeed = book?.source === "LIVE";
+  return mergeLiveCandlesIntoSnapshot(stored, liveFeed ? (book?.candles["1m"] ?? []) : [], {
+    isLiveAlert: !isTestAlert(alert),
+    marketOpen: liveFeed && (scan?.marketOpen ?? book?.marketOpen) === true,
+    nowSec: Math.floor(Date.now() / 1000),
+  });
 }
 
 loadAlerts();
@@ -72,7 +94,7 @@ loadAlerts();
 async function recordSetup(plan: TradePlan, candles1m: Candle[], nowSec: number): Promise<void> {
   if (seen.has(plan.id)) return;
   seen.add(plan.id);
-  const message = formatPlan(plan);
+  const message = formatPlan(plan) + "\n\n" + liveChartLink(plan.id);
   let snapshot: AlertSnapshot | null = null;
   try {
     snapshot = buildAlertSnapshot(plan, candles1m, nowSec);
@@ -324,15 +346,18 @@ async function sendHistoricalTestAlert(): Promise<AlertRecord> {
   console.log(
     `historical test alert: ${plan.id} at ${atSec} (${candlesScanned} candles, ${earliestSec}..${latestSec}, ${pages} page(s))`,
   );
+  const alertId = `test-hist-${atSec}-${Date.now()}`;
   const message = [
     "\ud83e\uddea TEST ALERT \u2014 REAL HISTORICAL OANDA SETUP",
     `Occurred: ${formatLondon(atSec)} (backscan test \u2014 not a live trade)`,
     "",
     formatPlan(plan),
+    "",
+    liveChartLink(alertId),
   ].join("\n");
   const telegram = telegramConfigured() ? await sendTelegram(message) : "skipped";
   const record: AlertRecord = {
-    id: `test-hist-${atSec}-${Date.now()}`,
+    id: alertId,
     createdAt: atSec,
     pair: plan.pair,
     direction: plan.direction,
@@ -373,8 +398,9 @@ export async function sendTestAlert(): Promise<AlertRecord> {
     }
   }
 
+  const alertId = `test-${Date.now()}`;
   const message = sample
-    ? `${TEST_HEADER}\n\n${formatPlan(sample.plan)}`
+    ? `${TEST_HEADER}\n\n${formatPlan(sample.plan)}\n\n${liveChartLink(alertId)}`
     : [
         "MMXM TEST ALERT",
         "Shaun Smith Buy/Sell desk",
@@ -384,7 +410,7 @@ export async function sendTestAlert(): Promise<AlertRecord> {
   const telegram = telegramConfigured() ? await sendTelegram(message) : "skipped";
   const plan = sample?.plan ?? null;
   const record: AlertRecord = {
-    id: `test-${Date.now()}`,
+    id: alertId,
     createdAt: Math.floor(Date.now() / 1000),
     pair: plan?.pair ?? "EUR/USD",
     direction: plan?.direction ?? "buy",

@@ -40,7 +40,8 @@ app.get("/api/chart", (req, res) => {
 });
 
 app.get("/api/alerts/snapshot", (req, res) => {
-  const snapshot = getAlertSnapshot(String(req.query.id || ""));
+  const mode = req.query.mode === "snapshot" ? "snapshot" : "live";
+  const snapshot = getAlertSnapshot(String(req.query.id || ""), mode);
   if (!snapshot) {
     res.status(404).json({ error: "No snapshot for this alert" });
     return;
