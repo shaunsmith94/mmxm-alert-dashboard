@@ -135,3 +135,67 @@ button { cursor: pointer; touch-action: manipulation; }
     padding: calc(22px + env(safe-area-inset-top)) 20px calc(48px + env(safe-area-inset-bottom));
   }
 }
+
+/* Alert history: annotated snapshots */
+.alert-item { padding: 0; overflow: hidden; }
+.alert-item.buy { border-left: 3px solid var(--buy); }
+.alert-item.sell { border-left: 3px solid var(--sell); }
+.alert-toggle {
+  display: flex; align-items: center; justify-content: space-between; gap: 10px; width: 100%;
+  min-height: 56px; padding: 10px 12px; background: transparent; border: 0; color: inherit; text-align: left;
+}
+.alert-title { display: grid; gap: 2px; min-width: 0; }
+.alert-title .sub { margin-top: 0; }
+.alert-cta {
+  flex: none; border: 1px solid var(--line); background: var(--panel-2); border-radius: 999px;
+  padding: 8px 12px; font-size: 0.8rem; min-height: 36px; display: inline-flex; align-items: center;
+}
+.alert-item.buy .alert-cta { color: var(--buy); border-color: #245c42; }
+.alert-item.sell .alert-cta { color: var(--sell); border-color: #6a3038; }
+.alert-detail { padding: 0 10px 12px; display: grid; gap: 10px; }
+.snap-note, .snap-error { color: var(--muted); font-size: 0.84rem; padding: 6px 2px; }
+.snap-error { color: var(--sell); }
+.snap-head { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 4px 10px; font-size: 0.84rem; }
+.snap-head span { color: var(--muted); font-size: 0.76rem; }
+.snap-htf { display: flex; flex-wrap: wrap; gap: 6px; }
+.snap-htf span {
+  border: 1px solid var(--line); background: var(--panel-2); border-radius: 999px;
+  padding: 3px 10px; font-size: 0.74rem; color: var(--muted);
+}
+.snap-chart {
+  height: 340px; width: 100%; border: 1px solid var(--line); border-radius: 12px; overflow: hidden; background: #0b1016;
+}
+.timeline { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
+.timeline li { display: flex; gap: 10px; align-items: flex-start; }
+.badge {
+  flex: none; width: 24px; height: 24px; border-radius: 50%; color: #0b1016; font-weight: 700;
+  font-size: 0.8rem; display: inline-flex; align-items: center; justify-content: center; margin-top: 1px;
+}
+.badge.zone { background: transparent; border: 1.5px solid; color: var(--text); font-size: 0.78rem; }
+.tl-body { min-width: 0; flex: 1; }
+.tl-head { display: flex; flex-wrap: wrap; justify-content: space-between; gap: 2px 10px; font-size: 0.86rem; }
+.tl-meta { color: var(--muted); font-family: "IBM Plex Mono", monospace; font-size: 0.72rem; }
+.tl-detail { color: var(--muted); font-size: 0.78rem; margin-top: 2px; line-height: 1.35; }
+.lvl-grid { display: grid; grid-template-columns: 1fr 1fr; gap: 6px; }
+.lvl {
+  background: var(--panel-2); border: 1px solid var(--line); border-left: 3px solid var(--muted);
+  border-radius: 8px; padding: 6px 8px; display: grid; gap: 1px;
+}
+.lvl span { color: var(--muted); font-size: 0.7rem; }
+.lvl strong { font-family: "IBM Plex Mono", monospace; font-size: 0.82rem; }
+.why { border: 1px solid var(--line); border-radius: 12px; padding: 10px 12px; background: var(--panel-2); }
+.why.buy { border-color: #245c42; }
+.why.sell { border-color: #6a3038; }
+.why h4 { margin: 0 0 8px; font-size: 0.98rem; }
+.why.buy h4 { color: var(--buy); }
+.why.sell h4 { color: var(--sell); }
+.why ul { list-style: none; margin: 0; padding: 0; display: grid; gap: 8px; }
+.why li { display: grid; gap: 2px; font-size: 0.8rem; line-height: 1.4; }
+.why li strong { font-size: 0.8rem; }
+.why li span { color: #c3cfdc; }
+.raw summary { color: var(--muted); font-size: 0.78rem; cursor: pointer; min-height: 32px; }
+.raw pre { margin: 6px 0 0; }
+@media (min-width: 860px) {
+  .snap-chart { height: 440px; }
+  .lvl-grid { grid-template-columns: repeat(6, 1fr); }
+}

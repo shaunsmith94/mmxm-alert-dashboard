@@ -2,13 +2,17 @@ import fs from "node:fs";
 import path from "node:path";
 import { formatPlan, scanMarket } from "../src/mmxm/engine";
 import { sanitizeCandles } from "../src/mmxm/candles";
+import { buildAlertSnapshot } from "../src/mmxm/snapshot";
 import { formatLondon, sessionAt } from "../src/mmxm/sessions";
-import type { AlertRecord, ChartPayload, DashboardState, Pair, Timeframe, TradePlan } from "../src/mmxm/types";
+import type { AlertRecord, AlertSnapshot, Candle, ChartPayload, DashboardState, Pair, Timeframe, TradePlan } from "../src/mmxm/types";
 import { loadBooks, oandaConfigured, telegramConfigured } from "./feeds";
 import { sendTelegram } from "./telegram";
 
 const DATA_DIR = path.resolve(process.cwd(), "data");
 const ALERT_FILE = path.join(DATA_DIR, "alerts.json");
+const MAX_ALERTS = 200;
+/** Only the newest alerts keep their (candle-heavy) chart snapshot, so alerts.json stays small. */
+const MAX_SNAPSHOTS = 60;
 
 let scanning = false;
 let lastScanAt: number | null = null;
@@ -21,7 +25,7 @@ function loadAlerts(): void {
   try {
     if (!fs.existsSync(ALERT_FILE)) return;
     const parsed = JSON.parse(fs.readFileSync(ALERT_FILE, "utf8")) as AlertRecord[];
-    alerts = parsed.slice(-200);
+    alerts = parsed.slice(-MAX_ALERTS);
     for (const a of alerts) {
       if (a.setup?.id) seen.add(a.setup.id);
     }
@@ -32,15 +36,47 @@ function loadAlerts(): void {
 
 function saveAlerts(): void {
   fs.mkdirSync(DATA_DIR, { recursive: true });
-  fs.writeFileSync(ALERT_FILE, JSON.stringify(alerts.slice(-200), null, 2));
+  alerts = capAlerts(alerts);
+  fs.writeFileSync(ALERT_FILE, JSON.stringify(alerts));
+}
+
+function capAlerts(list: AlertRecord[]): AlertRecord[] {
+  const kept = list.slice(-MAX_ALERTS);
+  const cutoff = kept.length - MAX_SNAPSHOTS;
+  return kept.map((a, i) => {
+    if (i >= cutoff || !a.snapshot) return a;
+    const { snapshot: _drop, ...rest } = a;
+    return rest;
+  });
+}
+
+/** Alerts as sent in /api/state: snapshots are fetched on demand (see getAlertSnapshot). */
+function publicAlerts(): AlertRecord[] {
+  return alerts
+    .slice()
+    .reverse()
+    .map((a) => {
+      const { snapshot, ...rest } = a;
+      return { ...rest, hasSnapshot: Boolean(snapshot) };
+    });
+}
+
+export function getAlertSnapshot(id: string): AlertSnapshot | null {
+  return alerts.find((a) => a.id === id)?.snapshot ?? null;
 }
 
 loadAlerts();
 
-async function recordSetup(plan: TradePlan): Promise<void> {
+async function recordSetup(plan: TradePlan, candles1m: Candle[], nowSec: number): Promise<void> {
   if (seen.has(plan.id)) return;
   seen.add(plan.id);
   const message = formatPlan(plan);
+  let snapshot: AlertSnapshot | null = null;
+  try {
+    snapshot = buildAlertSnapshot(plan, candles1m, nowSec);
+  } catch (err) {
+    console.error("snapshot capture failed", err);
+  }
   const telegram = await sendTelegram(message);
   const record: AlertRecord = {
     id: plan.id,
@@ -53,8 +89,9 @@ async function recordSetup(plan: TradePlan): Promise<void> {
     message,
     telegram,
     setup: plan,
+    ...(snapshot ? { snapshot } : {}),
   };
-  alerts = [...alerts, record].slice(-200);
+  alerts = [...alerts, record];
   saveAlerts();
 }
 
@@ -69,7 +106,8 @@ export async function runScan(): Promise<DashboardState> {
       // Only alert on valid-RR setups from LIVE data while that market is open.
       // Demo/replay candles and the FX/Gold weekend close must never trigger Telegram.
       if (pair.setup?.rrOk && pair.source === "LIVE" && pair.marketOpen === true) {
-        await recordSetup(pair.setup);
+        const book = booksCache.find((b) => b.pair === pair.pair);
+        await recordSetup(pair.setup, book?.candles["1m"] ?? [], nowSec);
       }
     }
     lastScanAt = nowSec;
@@ -85,7 +123,7 @@ export async function runScan(): Promise<DashboardState> {
       demoBanner: demo ? "Replay / Demo Data — add OANDA key for live FX & Gold" : null,
       pairs,
       signals: pairs.flatMap((p) => [p.setup, p.rejected].filter(Boolean) as TradePlan[]),
-      alerts: alerts.slice().reverse(),
+      alerts: publicAlerts(),
     };
     return state;
   } finally {
@@ -132,9 +170,9 @@ export async function sendTestAlert(): Promise<AlertRecord> {
     telegram: telegram === "sent" ? "test" : telegram,
     setup: null,
   };
-  alerts = [...alerts, record].slice(-200);
+  alerts = [...alerts, record];
   saveAlerts();
-  if (state) state.alerts = alerts.slice().reverse();
+  if (state) state.alerts = publicAlerts();
   return record;
 }
 

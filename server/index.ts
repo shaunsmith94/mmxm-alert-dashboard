@@ -2,7 +2,7 @@ import express from "express";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { PAIRS, TIMEFRAMES, type Pair, type Timeframe } from "../src/mmxm/types";
-import { getChart, getState, runScan, sendTestAlert, startPolling } from "./scanner";
+import { getAlertSnapshot, getChart, getState, runScan, sendTestAlert, startPolling } from "./scanner";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const app = express();
@@ -37,6 +37,15 @@ app.get("/api/chart", (req, res) => {
     return;
   }
   res.json(chart);
+});
+
+app.get("/api/alerts/snapshot", (req, res) => {
+  const snapshot = getAlertSnapshot(String(req.query.id || ""));
+  if (!snapshot) {
+    res.status(404).json({ error: "No snapshot for this alert" });
+    return;
+  }
+  res.json(snapshot);
 });
 
 app.post("/api/telegram/test", async (_req, res) => {

@@ -5,6 +5,7 @@ import { gapOverlapsZone, priceInGap } from "./fvg";
 import { detectSmt } from "./smt";
 import { sessionAt } from "./sessions";
 import { lastSwing } from "./swings";
+import { buildTrigger } from "./snapshot";
 import type {
   Alignment,
   Candle,
@@ -153,6 +154,10 @@ function buildPlan(args: {
   h1: TimeframeState;
   triggerTime: number;
   notes: string[];
+  cisd: CisdEvent;
+  m1Candles: Candle[];
+  h1Candles: Candle[];
+  m15Note: string | null;
 }): TradePlan | null {
   const gap = pickEntryGap(args.m1, args.direction);
   if (!gap) return null;
@@ -202,6 +207,19 @@ function buildPlan(args: {
     stop.toFixed(5),
   ].join("|");
 
+  const trigger = buildTrigger({
+    direction: args.direction,
+    cisd: args.cisd,
+    gap,
+    m1Candles: args.m1Candles,
+    m1: args.m1,
+    h1: args.h1,
+    h1Candles: args.h1Candles,
+    dealingPrice,
+    protectedSwing,
+    m15Note: args.m15Note,
+  });
+
   return {
     id,
     pair: args.pair,
@@ -220,6 +238,7 @@ function buildPlan(args: {
     rejectedReason,
     triggerTime: args.triggerTime,
     notes: args.notes,
+    ...(trigger ? { trigger } : {}),
   };
 }
 
@@ -279,6 +298,15 @@ export function scanPair(
     if (preferLagging) notes.push("Lagging SMT pair");
     if (m1.fvgs.some((g) => g.inverted)) notes.push("1m iFVG");
 
+    const m15Parts: string[] = [];
+    if (clean15Soup) m15Parts.push("clean 15m Turtle Soup");
+    if (m15.cisd?.direction === draw) m15Parts.push("15m CISD aligned");
+    if (m5.cisd?.direction === draw) m15Parts.push("5m CISD aligned");
+    if (smt && smt.direction === draw && (m15.earlySmtCisd || m15.structuralCisd || m5.earlySmtCisd || m5.structuralCisd)) {
+      m15Parts.push("SMT divergence CISD");
+    }
+    m15Parts.push(rb.reason);
+
     const minAlign = alignment["1H"] === draw && (alignment["15m"] === draw || alignment["5m"] === draw || clean15Soup);
     if (
       rebalanced &&
@@ -307,6 +335,10 @@ export function scanPair(
         h1,
         triggerTime: m1Trigger.cisd.confirmTime,
         notes,
+        cisd: m1Trigger.cisd,
+        m1Candles: data.candles["1m"],
+        h1Candles: data.candles["1H"],
+        m15Note: m15Parts.length ? "15m/5m confirmation: " + m15Parts.join(", ") : null,
       });
       if (plan) {
         if (plan.rrOk) setup = plan;

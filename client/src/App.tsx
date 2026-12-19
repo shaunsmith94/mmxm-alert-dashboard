@@ -2,6 +2,7 @@ import { useEffect, useMemo, useRef, useState } from "react";
 import type { ChartPayload, CisdMode, DashboardState, Direction, Grade, Pair, PairScan, Session, Timeframe, TradePlan } from "../../src/mmxm/types";
 import { PAIRS, TIMEFRAMES } from "../../src/mmxm/types";
 import { fetchChart, fetchState, scanNow, sendTestTelegram } from "./api";
+import { AlertHistory } from "./AlertHistory";
 import { ChartPanel } from "./ChartPanel";
 import { cisdLabel, px } from "./format";
 import { PLAYBOOK } from "./playbook";
@@ -283,17 +284,7 @@ export default function App() {
 
       <section className="section">
         <h2>Alert history</h2>
-        <div className="feed">
-          {(state?.alerts ?? []).length === 0 && <div className="feed-item">No alerts yet.</div>}
-          {(state?.alerts ?? []).map((alert) => (
-            <div key={alert.id} className="feed-item">
-              <strong>
-                {alert.pair} · {alert.telegram}
-              </strong>
-              <pre>{alert.message}</pre>
-            </div>
-          ))}
-        </div>
+        <AlertHistory alerts={state?.alerts ?? []} />
       </section>
 
       {playbook && (

@@ -103,6 +103,46 @@ export interface TimeframeState {
   lastTime: number;
 }
 
+/** Exact trigger candles/levels the engine used to build a trade plan (all times are unix seconds). */
+export interface TradeTrigger {
+  timeframe: Timeframe;
+  sweep: {
+    time: number;
+    /** Extreme of the sweep candle (its wick low for buys, wick high for sells). */
+    price: number;
+    /** The swept liquidity level (swing high/low or SMT extreme). */
+    level: number;
+    kind: "high" | "low";
+    erl: boolean | null;
+  };
+  deliverySeries: { startTime: number; endTime: number; high: number; low: number; level: number } | null;
+  cisd: { time: number; close: number; level: number; mode: CisdMode };
+  /** Swing price the protected stop loss sits beyond. */
+  protectedSwing: number;
+  fvg: {
+    startTime: number;
+    middleTime: number;
+    endTime: number;
+    top: number;
+    bottom: number;
+    inverted: boolean;
+    invertedTime: number | null;
+  };
+  htf: {
+    bias: Direction;
+    h1SweepTime: number | null;
+    h1SweepPrice: number | null;
+    h1CisdTime: number | null;
+    h1CisdLevel: number | null;
+    eqHigh: number | null;
+    eqLow: number | null;
+    eq: number | null;
+    zone: "discount" | "premium" | "equilibrium" | null;
+    dealingPrice: number;
+    m15Note: string | null;
+  };
+}
+
 export interface TradePlan {
   id: string;
   pair: Pair;
@@ -121,6 +161,61 @@ export interface TradePlan {
   rejectedReason: string | null;
   triggerTime: number;
   notes: string[];
+  trigger?: TradeTrigger;
+}
+
+export type MarkerRole = "sweep" | "delivery_series" | "cisd" | "displacement" | "fvg_inversion" | "entry";
+
+export interface SnapshotMarker {
+  /** 1-based number shown on the chart and in the legend. */
+  n: number;
+  role: MarkerRole;
+  label: string;
+  detail: string;
+  time: number;
+  price: number;
+  position: "above" | "below";
+  /** False when the candle fell outside the stored window (still listed in the timeline). */
+  onChart: boolean;
+}
+
+export type SnapshotLevelKey = "entry_low" | "entry_high" | "sl" | "partial" | "runner" | "swept" | "cisd";
+
+export interface SnapshotLevel {
+  key: SnapshotLevelKey;
+  label: string;
+  price: number;
+}
+
+export interface SnapshotZone {
+  key: "entry_fvg" | "cisd_series";
+  label: string;
+  top: number;
+  bottom: number;
+  startTime: number;
+  endTime: number;
+}
+
+export interface SnapshotReason {
+  title: string;
+  detail: string;
+}
+
+/** Chart + annotation snapshot captured at the moment a verified setup alerts. */
+export interface AlertSnapshot {
+  version: 1;
+  capturedAt: number;
+  pair: Pair;
+  direction: Direction;
+  /** Execution timeframe the candles belong to (where sweep/CISD/FVG/entry fired). */
+  timeframe: Timeframe;
+  /** Higher-timeframe context lines (1H / 15m / dealing range) for the header. */
+  htfContext: string[];
+  candles: Candle[];
+  markers: SnapshotMarker[];
+  levels: SnapshotLevel[];
+  zones: SnapshotZone[];
+  reasons: SnapshotReason[];
 }
 
 export interface PairScan {
@@ -163,6 +258,10 @@ export interface AlertRecord {
   message: string;
   telegram: "sent" | "skipped" | "failed" | "test";
   setup: TradePlan | null;
+  /** Annotated chart snapshot. Absent on older alerts and manual test alerts. */
+  snapshot?: AlertSnapshot;
+  /** Set on alerts sent in /api/state (snapshot is fetched on demand to keep polling light). */
+  hasSnapshot?: boolean;
 }
 
 export interface DashboardState {

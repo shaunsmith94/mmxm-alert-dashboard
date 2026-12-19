@@ -1,4 +1,4 @@
-import type { ChartPayload, DashboardState, Pair, Timeframe } from "../../src/mmxm/types";
+import type { AlertSnapshot, ChartPayload, DashboardState, Pair, Timeframe } from "../../src/mmxm/types";
 
 export async function fetchState(): Promise<DashboardState> {
   const res = await fetch("/api/state");
@@ -21,5 +21,11 @@ export async function fetchChart(pair: Pair, tf: Timeframe): Promise<ChartPayloa
 export async function sendTestTelegram(): Promise<{ telegram: string; message: string }> {
   const res = await fetch("/api/telegram/test", { method: "POST" });
   if (!res.ok) throw new Error("Test alert failed");
+  return res.json();
+}
+
+export async function fetchAlertSnapshot(id: string): Promise<AlertSnapshot> {
+  const res = await fetch("/api/alerts/snapshot?id=" + encodeURIComponent(id));
+  if (!res.ok) throw new Error("Snapshot unavailable");
   return res.json();
 }
