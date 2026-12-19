@@ -1,11 +1,12 @@
 import fs from "node:fs";
 import path from "node:path";
-import { formatPlan, scanMarket } from "../src/mmxm/engine";
+import { formatPlan, scanMarket, type PairCandles } from "../src/mmxm/engine";
 import { sanitizeCandles } from "../src/mmxm/candles";
 import { buildAlertSnapshot } from "../src/mmxm/snapshot";
 import { formatLondon, sessionAt } from "../src/mmxm/sessions";
 import type { AlertRecord, AlertSnapshot, Candle, ChartPayload, DashboardState, Pair, Timeframe, TradePlan } from "../src/mmxm/types";
 import { loadBooks, oandaConfigured, telegramConfigured } from "./feeds";
+import { buildReplayBooks } from "../src/mmxm/replay";
 import { sendTelegram } from "./telegram";
 
 const DATA_DIR = path.resolve(process.cwd(), "data");
@@ -150,25 +151,83 @@ export function getChart(pair: Pair, timeframe: Timeframe): ChartPayload | null 
   };
 }
 
+const TEST_HEADER = "\ud83e\uddea TEST ALERT (SAMPLE SETUP \u2014 NO TRADE IMPLIED)";
+
+interface SampleSetup {
+  plan: TradePlan;
+  candles1m: Candle[];
+}
+
+/**
+ * Pick a verified replay setup for the test alert. Prefers one showing both SMT divergence and
+ * 50% EQ validation (GBP/USD BUY first), then any verified setup with SMT, then any verified one.
+ */
+function pickSampleSetup(nowSec: number): SampleSetup | null {
+  const replay = buildReplayBooks(nowSec);
+  const books: PairCandles[] = (Object.keys(replay) as (keyof typeof replay)[]).map((pair) => ({
+    pair,
+    source: "DEMO",
+    sourceLabel: "Replay / Demo Data",
+    marketOpen: false,
+    candles: replay[pair].byTf,
+  }));
+  const { pairs } = scanMarket(books, nowSec);
+  const verified = pairs.filter((p) => p.setup?.rrOk).map((p) => p.setup as TradePlan);
+  const hasSmt = (plan: TradePlan) => Boolean(plan.trigger?.smt);
+  const hasEq = (plan: TradePlan) => {
+    const h = plan.trigger?.htf;
+    return Boolean(h && h.eq !== null && h.eqHigh !== null && h.eqLow !== null && h.zone);
+  };
+  const plan =
+    verified.find((p) => p.pair === "GBP/USD" && hasSmt(p) && hasEq(p)) ??
+    verified.find((p) => hasSmt(p) && hasEq(p)) ??
+    verified.find((p) => hasSmt(p)) ??
+    verified[0];
+  if (!plan) return null;
+  return { plan, candles1m: replay[plan.pair as keyof typeof replay]?.candles1m ?? [] };
+}
+
 export async function sendTestAlert(): Promise<AlertRecord> {
-  const message = [
-    "MMXM TEST ALERT",
-    "Shaun Smith Buy/Sell desk",
-    `Session: ${sessionAt(Math.floor(Date.now() / 1000))}`,
-    "This is a connectivity check. No trade is implied.",
-  ].join("\n");
+  const nowSec = Math.floor(Date.now() / 1000);
+  let sample: SampleSetup | null = null;
+  try {
+    sample = pickSampleSetup(nowSec);
+  } catch (err) {
+    console.error("test alert sample setup failed", err);
+  }
+
+  let snapshot: AlertSnapshot | null = null;
+  if (sample) {
+    try {
+      snapshot = buildAlertSnapshot(sample.plan, sample.candles1m, nowSec);
+    } catch (err) {
+      console.error("test alert snapshot capture failed", err);
+    }
+  }
+
+  const message = sample
+    ? `${TEST_HEADER}\n\n${formatPlan(sample.plan)}`
+    : [
+        "MMXM TEST ALERT",
+        "Shaun Smith Buy/Sell desk",
+        `Session: ${sessionAt(nowSec)}`,
+        "This is a connectivity check. No trade is implied.",
+      ].join("\n");
   const telegram = telegramConfigured() ? await sendTelegram(message) : "skipped";
+  const plan = sample?.plan ?? null;
   const record: AlertRecord = {
     id: `test-${Date.now()}`,
     createdAt: Math.floor(Date.now() / 1000),
-    pair: "EUR/USD",
-    direction: "buy",
-    grade: "A",
-    cisdMode: "standard",
-    session: sessionAt(Math.floor(Date.now() / 1000)),
+    pair: plan?.pair ?? "EUR/USD",
+    direction: plan?.direction ?? "buy",
+    grade: plan?.grade ?? "A",
+    cisdMode: plan?.cisdMode ?? "standard",
+    session: plan?.session ?? sessionAt(nowSec),
     message,
     telegram: telegram === "sent" ? "test" : telegram,
-    setup: null,
+    setup: plan,
+    ...(snapshot ? { snapshot } : {}),
+    hasSnapshot: Boolean(snapshot),
   };
   alerts = [...alerts, record];
   saveAlerts();

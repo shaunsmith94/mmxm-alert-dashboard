@@ -152,6 +152,11 @@ function AlertDetail({ alert }: { alert: AlertRecord }) {
             : "Manual test alert — no trade was implied, so there is no chart."}
         </div>
       )}
+      {(alert.telegram === "test" || alert.id.startsWith("test-")) && plan && (
+        <div className="snap-note test-note">
+          🧪 Test alert — annotated replay sample setup so you can inspect the chart and breakdown. No trade implied.
+        </div>
+      )}
       {snapshot && status === "ready" && (
         <>
           <div className="snap-head">
@@ -199,6 +204,7 @@ export function AlertHistory({ alerts }: { alerts: AlertRecord[] }) {
     <div className="feed">
       {alerts.map((alert) => {
         const verified = Boolean(alert.setup);
+        const isTest = alert.telegram === "test" || alert.id.startsWith("test-");
         const open = openId === alert.id;
         const plan = alert.setup;
         return (
@@ -213,6 +219,7 @@ export function AlertHistory({ alerts }: { alerts: AlertRecord[] }) {
                 <strong>
                   {alert.pair}
                   {verified ? ` ${alert.direction.toUpperCase()} ${alert.grade}` : " · test alert"}
+                  {isTest && verified && <span className="test-badge" title="Test alert built from a replay sample setup — no trade implied">TEST</span>}
                 </strong>
                 <span className="sub">
                   {londonStamp(alert.createdAt)} London · {alert.telegram}

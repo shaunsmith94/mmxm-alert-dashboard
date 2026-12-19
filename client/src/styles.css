@@ -208,3 +208,17 @@ button { cursor: pointer; touch-action: manipulation; }
   .snap-chart { height: 440px; }
   .lvl-grid { grid-template-columns: repeat(6, 1fr); }
 }
+
+.test-badge {
+  display: inline-block;
+  margin-left: 8px;
+  padding: 1px 6px;
+  border: 1px solid #c9a227;
+  border-radius: 999px;
+  color: #e6c35c;
+  font-size: 0.62rem;
+  font-weight: 600;
+  letter-spacing: 0.08em;
+  vertical-align: middle;
+}
+.snap-note.test-note { color: #e6c35c; }
