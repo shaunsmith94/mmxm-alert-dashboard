@@ -197,3 +197,35 @@ describe("Lagging SMT CISD modes", () => {
     expect(structural === null || structural.mode === "structural").toBe(true);
   });
 });
+
+describe("Chart candle validity", () => {
+  it("produces valid, strictly ascending OHLC candles for every replay pair and timeframe", async () => {
+    const { sanitizeCandles } = await import("../src/mmxm/candles");
+    const now = Math.floor(Date.UTC(2026, 11, 19, 21, 0, 0) / 1000);
+    const replay = buildReplayBooks(now);
+    for (const pair of ["EUR/USD", "GBP/USD", "XAU/USD"] as const) {
+      for (const tf of TIMEFRAMES) {
+        const candles = sanitizeCandles(replay[pair].byTf[tf]);
+        expect(candles.length).toBeGreaterThan(0);
+        for (let i = 0; i < candles.length; i++) {
+          const k = candles[i];
+          expect(k.high).toBeGreaterThanOrEqual(Math.max(k.open, k.close));
+          expect(k.low).toBeLessThanOrEqual(Math.min(k.open, k.close));
+          if (i > 0) expect(k.time).toBeGreaterThan(candles[i - 1].time);
+        }
+      }
+    }
+  });
+
+  it("repairs invalid, duplicate, and unordered candles", async () => {
+    const { sanitizeCandles } = await import("../src/mmxm/candles");
+    const out = sanitizeCandles([
+      { time: 120, open: 2, high: 1.5, low: 2, close: 2, volume: 1 },
+      { time: 60, open: 1, high: 1.2, low: 0.9, close: 1.1, volume: 1 },
+      { time: 60, open: 1, high: 1.3, low: 0.9, close: 1.2, volume: 1 },
+      { time: 180, open: Number.NaN, high: 1, low: 1, close: 1, volume: 1 },
+    ]);
+    expect(out.map((k) => k.time)).toEqual([60, 120]);
+    expect(out[1].high).toBe(2);
+  });
+});

@@ -99,11 +99,41 @@ export default function App() {
     return () => clearInterval(id);
   }, []);
 
+  const [chartError, setChartError] = useState<string | null>(null);
+
   useEffect(() => {
-    fetchChart(pair, tf)
-      .then(setChart)
-      .catch(() => setChart(null));
+    // Ignore responses from requests that are no longer for the selected pair/timeframe,
+    // so a slow earlier request can never overwrite the chart the user just picked.
+    let cancelled = false;
+    let attempt = 0;
+    let retry: ReturnType<typeof setTimeout> | undefined;
+    const loadChart = () => {
+      fetchChart(pair, tf)
+        .then((next) => {
+          if (cancelled) return;
+          setChart(next);
+          setChartError(null);
+        })
+        .catch(() => {
+          if (cancelled) return;
+          attempt += 1;
+          if (attempt <= 5) {
+            retry = setTimeout(loadChart, 1500 * attempt);
+          } else {
+            setChartError("Chart for " + pair + " " + tf + " is unavailable right now. Retrying...");
+            retry = setTimeout(loadChart, 8000);
+          }
+        });
+    };
+    loadChart();
+    return () => {
+      cancelled = true;
+      if (retry) clearTimeout(retry);
+    };
   }, [pair, tf, state?.generatedAt]);
+
+  // Only hand the chart panel data that belongs to the current selection.
+  const visibleChart = chart && chart.pair === pair && chart.timeframe === tf ? chart : null;
 
   const signals = useMemo(() => {
     const rows = state?.signals ?? [];
@@ -198,7 +228,8 @@ export default function App() {
             </button>
           ))}
         </div>
-        <ChartPanel chart={chart} />
+        {chartError && !visibleChart && <div className="banner">{chartError}</div>}
+        <ChartPanel chart={visibleChart} />
       </section>
 
       <section className="section">

@@ -8,7 +8,7 @@ import {
   type ISeriesApi,
   type UTCTimestamp,
 } from "lightweight-charts";
-import { decimals } from "../../src/mmxm/candles";
+import { decimals, sanitizeCandles } from "../../src/mmxm/candles";
 import type { ChartPayload, Pair } from "../../src/mmxm/types";
 import { px } from "./format";
 
@@ -53,15 +53,21 @@ export function ChartPanel({ chart }: { chart: ChartPayload | null }) {
 
   useEffect(() => {
     if (!chart || !series.current || !api.current) return;
-    series.current.setData(
-      chart.candles.map((c) => ({
-        time: c.time as UTCTimestamp,
-        open: c.open,
-        high: c.high,
-        low: c.low,
-        close: c.close,
-      })),
-    );
+    const clean = sanitizeCandles(chart.candles);
+    try {
+      series.current.setData(
+        clean.map((c) => ({
+          time: c.time as UTCTimestamp,
+          open: c.open,
+          high: c.high,
+          low: c.low,
+          close: c.close,
+        })),
+      );
+    } catch (err) {
+      console.error("Chart data rejected", err);
+      return;
+    }
 
     const places = decimals(chart.pair);
     series.current.applyOptions({
@@ -115,7 +121,17 @@ export function ChartPanel({ chart }: { chart: ChartPayload | null }) {
       add(chart.setup.partial, "#f0c14b", "Partial");
       add(chart.setup.dol, "#e8eef6", "DOL");
     }
-    api.current.timeScale().fitContent();
+    // On lower timeframes, fitContent squeezes thousands of 1m bars into a phone-width
+    // smear. Show the most recent stretch instead so individual candles are readable.
+    const maxBars = chart.timeframe === "1m" ? 150 : chart.timeframe === "5m" ? 220 : 0;
+    if (maxBars && clean.length > maxBars) {
+      api.current.timeScale().setVisibleLogicalRange({
+        from: clean.length - maxBars,
+        to: clean.length + 3,
+      });
+    } else {
+      api.current.timeScale().fitContent();
+    }
   }, [chart]);
 
   return (

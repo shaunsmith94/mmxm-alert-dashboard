@@ -70,3 +70,28 @@ export function decimals(pair: Pair): number {
   if (pair === "XAU/USD") return 2;
   return 5;
 }
+
+/**
+ * Return candles the chart library can always draw: finite OHLC values,
+ * strictly ascending unique timestamps, and high/low that contain open/close.
+ */
+export function sanitizeCandles(candles: Candle[] | undefined | null): Candle[] {
+  if (!Array.isArray(candles)) return [];
+  const byTime = new Map<number, Candle>();
+  for (const c of candles) {
+    if (!c) continue;
+    const time = Math.floor(Number(c.time));
+    const open = Number(c.open);
+    const close = Number(c.close);
+    let high = Number(c.high);
+    let low = Number(c.low);
+    if (![time, open, close].every(Number.isFinite)) continue;
+    if (!Number.isFinite(high)) high = Math.max(open, close);
+    if (!Number.isFinite(low)) low = Math.min(open, close);
+    high = Math.max(high, open, close);
+    low = Math.min(low, open, close);
+    const volume = Number(c.volume);
+    byTime.set(time, { time, open, high, low, close, volume: Number.isFinite(volume) ? volume : 0 });
+  }
+  return [...byTime.values()].sort((a, b) => a.time - b.time);
+}

@@ -1,6 +1,7 @@
 import fs from "node:fs";
 import path from "node:path";
 import { formatPlan, scanMarket } from "../src/mmxm/engine";
+import { sanitizeCandles } from "../src/mmxm/candles";
 import { formatLondon, sessionAt } from "../src/mmxm/sessions";
 import type { AlertRecord, ChartPayload, DashboardState, Pair, Timeframe, TradePlan } from "../src/mmxm/types";
 import { loadBooks, oandaConfigured, telegramConfigured } from "./feeds";
@@ -101,7 +102,7 @@ export function getChart(pair: Pair, timeframe: Timeframe): ChartPayload | null 
     pair,
     timeframe,
     source: book.source,
-    candles: book.candles[timeframe],
+    candles: sanitizeCandles(book.candles[timeframe]),
     state: scan.timeframes[timeframe],
     setup: scan.setup ?? scan.rejected,
   };

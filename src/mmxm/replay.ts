@@ -227,6 +227,8 @@ export function buildReplayBooks(nowSec: number): Record<"EUR/USD" | "GBP/USD" |
     if (candle.low < guHold) candle.low = guHold;
     if (candle.close < candle.low) candle.close = candle.low;
     if (candle.open < candle.low) candle.open = candle.low;
+    // A lifted low must never end up above the high, or the candle is invalid.
+    if (candle.high < candle.low) candle.high = Math.max(candle.open, candle.close, candle.low);
   }
 
   const xauPath = new Path(start, 2624.5);
