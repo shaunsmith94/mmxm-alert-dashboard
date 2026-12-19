@@ -191,6 +191,113 @@ async function fetchOandaLive(pair: Exclude<Pair, "BTC/USD">, tf: Timeframe): Pr
   return put(key, candles);
 }
 
+// ---------------------------------------------------------------------------------------------
+// Real OANDA history for the historical backscan (test alert). Sequential requests, complete
+// candles only, deduplicated and sorted ascending. Never touches replay/demo data.
+// ---------------------------------------------------------------------------------------------
+
+const OANDA_MAX_COUNT = 5000;
+/** Higher-timeframe candles fetched once; 1m is paged backwards separately. */
+export const HISTORY_HTF_BARS: Record<Exclude<Timeframe, "1m">, number> = {
+  "5m": 5000,
+  "15m": 2500,
+  "1H": 1500,
+  "4H": 800,
+};
+const HISTORY_PAUSE_MS = 120;
+
+function oandaHost(): string {
+  return process.env.OANDA_ENV === "live" ? "api-fxtrade.oanda.com" : "api-fxpractice.oanda.com";
+}
+
+/** One OANDA /candles page: up to `count` (<= 5000) complete candles ending at `toSec` (or now). */
+export async function fetchOandaHistoryPage(
+  pair: Exclude<Pair, "BTC/USD">,
+  tf: Timeframe,
+  count: number,
+  toSec?: number,
+): Promise<Candle[]> {
+  const n = Math.min(OANDA_MAX_COUNT, Math.max(1, Math.floor(count)));
+  const url =
+    `https://${oandaHost()}/v3/instruments/${OANDA_INST[pair]}/candles?granularity=${OANDA_GRAN[tf]}&price=M&count=${n}` +
+    (toSec ? `&to=${Math.floor(toSec)}` : "");
+  const headers = { Authorization: `Bearer ${process.env.OANDA_API_KEY}`, "Accept-Datetime-Format": "UNIX" };
+  let data: unknown;
+  try {
+    data = await fetchJson(url, headers);
+  } catch {
+    await sleep(RETRY_DELAY_MS);
+    data = await fetchJson(url, headers);
+  }
+  const rows = (data as {
+    candles?: Array<{ time: string; volume: number; mid?: { o: string; h: string; l: string; c: string }; complete: boolean }>;
+  }).candles;
+  return mergeCandles(
+    [],
+    (rows ?? [])
+      .filter((c) => c.complete && c.mid)
+      .map((c) => ({
+        time: Math.floor(Number(c.time)),
+        open: Number(c.mid!.o),
+        high: Number(c.mid!.h),
+        low: Number(c.mid!.l),
+        close: Number(c.mid!.c),
+        volume: c.volume,
+      })),
+  );
+}
+
+/** Merge candle lists: dedupe by time (later wins), drop non-finite rows, sort ascending. */
+export function mergeCandles(a: Candle[], b: Candle[]): Candle[] {
+  const byTime = new Map<number, Candle>();
+  for (const c of [...a, ...b]) {
+    if (![c.time, c.open, c.high, c.low, c.close].every(Number.isFinite)) continue;
+    byTime.set(c.time, c);
+  }
+  return [...byTime.values()].sort((x, y) => x.time - y.time);
+}
+
+/**
+ * Real OANDA books (LIVE, no replay) for the given pairs: first page of 1m candles plus the
+ * 5m/15m/1H/4H history the engine needs. Throws if OANDA cannot be reached.
+ */
+export async function loadOandaHistoryBooks(
+  pairs: Array<Exclude<Pair, "BTC/USD">>,
+  target1mBars = OANDA_MAX_COUNT,
+): Promise<PairCandles[]> {
+  if (!oandaConfigured()) throw new Error("OANDA is not configured");
+  const books: PairCandles[] = [];
+  for (const pair of pairs) {
+    const candles = {} as Record<Timeframe, Candle[]>;
+    candles["1m"] = await fetchOandaHistoryPage(pair, "1m", Math.min(target1mBars, OANDA_MAX_COUNT));
+    await sleep(HISTORY_PAUSE_MS);
+    for (const tf of TIMEFRAMES) {
+      if (tf === "1m") continue;
+      candles[tf] = await fetchOandaHistoryPage(pair, tf, HISTORY_HTF_BARS[tf]);
+      await sleep(HISTORY_PAUSE_MS);
+    }
+    books.push({ pair, source: "LIVE", sourceLabel: "OANDA history", marketOpen: false, candles });
+  }
+  return books;
+}
+
+/** Page another `bars` 1m candles backwards (older) into every book. Returns bars added to the first book. */
+export async function extendOandaHistory1m(books: PairCandles[], bars = OANDA_MAX_COUNT): Promise<number> {
+  let added = 0;
+  for (const book of books) {
+    if (book.pair === "BTC/USD") continue;
+    const current = book.candles["1m"];
+    const earliest = current[0]?.time;
+    if (!earliest) continue;
+    const older = await fetchOandaHistoryPage(book.pair, "1m", bars, earliest);
+    const merged = mergeCandles(older, current);
+    if (book === books[0]) added = merged.length - current.length;
+    book.candles["1m"] = merged;
+    await sleep(HISTORY_PAUSE_MS);
+  }
+  return added;
+}
+
 function demoLabel(): string {
   return "Replay / Demo Data — add OANDA key for live FX & Gold";
 }

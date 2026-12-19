@@ -154,7 +154,9 @@ function AlertDetail({ alert }: { alert: AlertRecord }) {
       )}
       {(alert.telegram === "test" || alert.id.startsWith("test-")) && plan && (
         <div className="snap-note test-note">
-          🧪 Test alert — annotated replay sample setup so you can inspect the chart and breakdown. No trade implied.
+          {alert.testKind === "oanda-history"
+            ? `🧪 Historical OANDA test alert — real past setup from ${londonStamp(alert.occurredAt ?? alert.createdAt)} London, no live trade implied.`
+            : "🧪 Test alert — annotated replay sample setup so you can inspect the chart and breakdown. No trade implied."}
         </div>
       )}
       {snapshot && status === "ready" && (
@@ -219,7 +221,12 @@ export function AlertHistory({ alerts }: { alerts: AlertRecord[] }) {
                 <strong>
                   {alert.pair}
                   {verified ? ` ${alert.direction.toUpperCase()} ${alert.grade}` : " · test alert"}
-                  {isTest && verified && <span className="test-badge" title="Test alert built from a replay sample setup — no trade implied">TEST</span>}
+                  {isTest && verified &&
+                    (alert.testKind === "oanda-history" ? (
+                      <span className="test-badge" title="Test alert built from a real past OANDA setup — no live trade implied">TEST · REAL OANDA HISTORY</span>
+                    ) : (
+                      <span className="test-badge" title="Test alert built from a replay sample setup — no trade implied">TEST</span>
+                    ))}
                 </strong>
                 <span className="sub">
                   {londonStamp(alert.createdAt)} London · {alert.telegram}

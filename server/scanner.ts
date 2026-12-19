@@ -4,8 +4,9 @@ import { formatPlan, scanMarket, type PairCandles } from "../src/mmxm/engine";
 import { sanitizeCandles } from "../src/mmxm/candles";
 import { buildAlertSnapshot } from "../src/mmxm/snapshot";
 import { formatLondon, sessionAt } from "../src/mmxm/sessions";
-import type { AlertRecord, AlertSnapshot, Candle, ChartPayload, DashboardState, Pair, Timeframe, TradePlan } from "../src/mmxm/types";
-import { loadBooks, oandaConfigured, telegramConfigured } from "./feeds";
+import type { AlertRecord, AlertSnapshot, Candle, ChartPayload, DashboardState, Grade, Pair, Timeframe, TradePlan } from "../src/mmxm/types";
+import { extendOandaHistory1m, loadBooks, loadOandaHistoryBooks, oandaConfigured, telegramConfigured } from "./feeds";
+import { findLatestHistoricalSetup, type HistoricalSetup } from "../src/mmxm/backscan";
 import { buildReplayBooks } from "../src/mmxm/replay";
 import { sendTelegram } from "./telegram";
 
@@ -187,7 +188,147 @@ function pickSampleSetup(nowSec: number): SampleSetup | null {
   return { plan, candles1m: replay[plan.pair as keyof typeof replay]?.candles1m ?? [] };
 }
 
+/** Thrown by the historical test alert when no real setup could be produced. Never falls back to replay data. */
+export class HistoricalTestError extends Error {
+  constructor(
+    message: string,
+    readonly detail: Record<string, unknown> = {},
+  ) {
+    super(message);
+  }
+}
+
+const HISTORY_GRADES: Grade[] = ["A+", "A++"];
+const HISTORY_PAGE_1M = 5000;
+const HISTORY_MAX_PAGES = 4;
+const HISTORY_BUDGET_MS = 80_000;
+const HISTORY_SLICE_MS = 400;
+
+const yieldLoop = () => new Promise<void>((resolve) => setImmediate(resolve));
+
+/**
+ * Scan real OANDA EUR/USD history (with GBP/USD for SMT) backwards for the most recent A+/A++
+ * setup. Starts with 5000 1m candles and pages up to 4 pages (20,000 1m candles) further back.
+ * The CPU-heavy scan runs in short slices so the server keeps answering other requests.
+ */
+export async function findRealHistoricalSetup(): Promise<{
+  found: HistoricalSetup;
+  candlesScanned: number;
+  earliestSec: number;
+  latestSec: number;
+  pages: number;
+}> {
+  const deadline = Date.now() + HISTORY_BUDGET_MS;
+  let books: PairCandles[];
+  try {
+    books = await loadOandaHistoryBooks(["EUR/USD", "GBP/USD"], HISTORY_PAGE_1M);
+  } catch (err) {
+    throw new HistoricalTestError(
+      "Could not load real OANDA history: " + (err instanceof Error ? err.message : String(err)),
+    );
+  }
+  let beforeSec: number | undefined;
+  let candlesScanned = 0;
+  let earliestSec: number | null = null;
+  let latestSec: number | null = null;
+  let bestValid: Grade | null = null;
+  let bestRejected: Grade | null = null;
+  const rank = (g: Grade | null) => (g === "A++" ? 3 : g === "A+" ? 2 : g === "A" ? 1 : 0);
+  let pages = 1;
+  let timedOut = false;
+
+  for (;;) {
+    let exhausted = false;
+    while (!exhausted) {
+      if (Date.now() > deadline) {
+        timedOut = true;
+        break;
+      }
+      const r = findLatestHistoricalSetup(books, "EUR/USD", HISTORY_GRADES, {
+        beforeSec,
+        deadlineMs: Date.now() + HISTORY_SLICE_MS,
+      });
+      candlesScanned += r.candlesScanned;
+      if (r.latestSec !== null && latestSec === null) latestSec = r.latestSec;
+      if (r.earliestSec !== null) earliestSec = r.earliestSec;
+      if (rank(r.bestValidGrade) > rank(bestValid)) bestValid = r.bestValidGrade;
+      if (rank(r.bestRejectedGrade) > rank(bestRejected)) bestRejected = r.bestRejectedGrade;
+      if (r.found) {
+        return { found: r.found, candlesScanned, earliestSec: earliestSec ?? r.found.atSec, latestSec: latestSec ?? r.found.atSec, pages };
+      }
+      if (r.timedOut) {
+        beforeSec = r.earliestSec ?? beforeSec;
+        await yieldLoop();
+        continue;
+      }
+      exhausted = true;
+    }
+    if (timedOut || pages >= HISTORY_MAX_PAGES) break;
+    let added = 0;
+    try {
+      added = await extendOandaHistory1m(books, HISTORY_PAGE_1M);
+    } catch (err) {
+      console.warn("OANDA history paging failed", err);
+      break;
+    }
+    if (added <= 0) break;
+    pages++;
+    if (earliestSec !== null) beforeSec = earliestSec - 1;
+  }
+
+  const range =
+    earliestSec !== null && latestSec !== null
+      ? `${formatLondon(earliestSec)} → ${formatLondon(latestSec)}`
+      : "no usable candles";
+  const best = bestValid
+    ? `best valid grade seen: ${bestValid}`
+    : bestRejected
+      ? `only RR-rejected plans seen (best grade ${bestRejected})`
+      : "no valid setups at all";
+  throw new HistoricalTestError(
+    `No A+/A++ EUR/USD setup found in real OANDA history scanned (${range}, ${candlesScanned} 1m candles over ${pages} page(s)${timedOut ? ", time budget reached" : ""}); ${best}.`,
+    { earliestSec, latestSec, candlesScanned, pages, timedOut, bestValidGrade: bestValid, bestRejectedGrade: bestRejected },
+  );
+}
+
+async function sendHistoricalTestAlert(): Promise<AlertRecord> {
+  const { found, candlesScanned, earliestSec, latestSec, pages } = await findRealHistoricalSetup();
+  const { plan, snapshot, atSec } = found;
+  console.log(
+    `historical test alert: ${plan.id} at ${atSec} (${candlesScanned} candles, ${earliestSec}..${latestSec}, ${pages} page(s))`,
+  );
+  const message = [
+    "\ud83e\uddea TEST ALERT \u2014 REAL HISTORICAL OANDA SETUP",
+    `Occurred: ${formatLondon(atSec)} (backscan test \u2014 not a live trade)`,
+    "",
+    formatPlan(plan),
+  ].join("\n");
+  const telegram = telegramConfigured() ? await sendTelegram(message) : "skipped";
+  const record: AlertRecord = {
+    id: `test-hist-${atSec}-${Date.now()}`,
+    createdAt: atSec,
+    pair: plan.pair,
+    direction: plan.direction,
+    grade: plan.grade,
+    cisdMode: plan.cisdMode,
+    session: plan.session,
+    message,
+    telegram: telegram === "sent" ? "test" : telegram,
+    setup: plan,
+    testKind: "oanda-history",
+    occurredAt: atSec,
+    ...(snapshot ? { snapshot } : {}),
+    hasSnapshot: Boolean(snapshot),
+  };
+  alerts = [...alerts, record];
+  saveAlerts();
+  if (state) state.alerts = publicAlerts();
+  return record;
+}
+
 export async function sendTestAlert(): Promise<AlertRecord> {
+  // With OANDA configured the test alert is always a REAL past setup — never synthetic replay data.
+  if (oandaConfigured()) return sendHistoricalTestAlert();
   const nowSec = Math.floor(Date.now() / 1000);
   let sample: SampleSetup | null = null;
   try {
@@ -226,6 +367,7 @@ export async function sendTestAlert(): Promise<AlertRecord> {
     message,
     telegram: telegram === "sent" ? "test" : telegram,
     setup: plan,
+    testKind: "replay",
     ...(snapshot ? { snapshot } : {}),
     hasSnapshot: Boolean(snapshot),
   };

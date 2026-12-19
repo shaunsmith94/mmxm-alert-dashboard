@@ -379,6 +379,8 @@ export function scanPair(
 export function scanMarket(
   books: PairCandles[],
   nowSec: number,
+  /** Scan (and return) only this pair — SMT still uses EUR/USD + GBP/USD. Used by the historical backscan. */
+  only?: Pair,
 ): { pairs: PairScan[]; smt: SmtEvent | null } {
   const eu = books.find((b) => b.pair === "EUR/USD");
   const gu = books.find((b) => b.pair === "GBP/USD");
@@ -392,7 +394,7 @@ export function scanMarket(
     const s15 = s5 ? null : detectSmt(eu.candles["15m"], gu.candles["15m"], eu15, gu15);
     smt = s5 ? { ...s5, timeframe: "5m" } : s15 ? { ...s15, timeframe: "15m" } : null;
   }
-  const pairs = books.map((book) => {
+  const pairs = books.filter((book) => !only || book.pair === only).map((book) => {
     const pairSmt = book.pair === "EUR/USD" || book.pair === "GBP/USD" ? smt : smt;
     return scanPair(book, book.pair === "XAU/USD" || book.pair === "BTC/USD" ? null : pairSmt, nowSec);
   });

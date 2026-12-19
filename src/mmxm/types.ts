@@ -300,6 +300,10 @@ export interface AlertRecord {
   setup: TradePlan | null;
   /** Annotated chart snapshot. Absent on older alerts and manual test alerts. */
   snapshot?: AlertSnapshot;
+  /** "oanda-history": test alert built from a real past OANDA setup. "replay": synthetic sample. */
+  testKind?: "oanda-history" | "replay";
+  /** Unix sec the real historical setup occurred (oanda-history test alerts). */
+  occurredAt?: number;
   /** Set on alerts sent in /api/state (snapshot is fetched on demand to keep polling light). */
   hasSnapshot?: boolean;
 }

@@ -2,7 +2,7 @@ import express from "express";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { PAIRS, TIMEFRAMES, type Pair, type Timeframe } from "../src/mmxm/types";
-import { getAlertSnapshot, getChart, getState, runScan, sendTestAlert, startPolling } from "./scanner";
+import { getAlertSnapshot, getChart, getState, HistoricalTestError, runScan, sendTestAlert, startPolling } from "./scanner";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const app = express();
@@ -49,8 +49,18 @@ app.get("/api/alerts/snapshot", (req, res) => {
 });
 
 app.post("/api/telegram/test", async (_req, res) => {
-  const record = await sendTestAlert();
-  res.json(record);
+  try {
+    const record = await sendTestAlert();
+    const { snapshot: _snapshot, ...rest } = record;
+    res.json(rest);
+  } catch (err) {
+    console.error("test alert failed", err);
+    if (err instanceof HistoricalTestError) {
+      res.status(err.detail.timedOut ? 504 : 404).json({ error: err.message, ...err.detail });
+      return;
+    }
+    res.status(500).json({ error: err instanceof Error ? err.message : "Test alert failed" });
+  }
 });
 
 const dist = path.resolve(__dirname, "../dist");
