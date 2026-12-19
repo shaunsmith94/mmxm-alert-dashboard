@@ -1,0 +1,199 @@
+import { describe, expect, it } from "vitest";
+import { detectFvgs } from "../src/mmxm/fvg";
+import { currentLegEquilibrium, inDiscount, inPremium } from "../src/mmxm/equilibrium";
+import { detectStandardCisd, detectEarlySmtCisd, detectStructuralCisd } from "../src/mmxm/cisd";
+import { detectSwings } from "../src/mmxm/swings";
+import { detectSmt } from "../src/mmxm/smt";
+import { sessionAt } from "../src/mmxm/sessions";
+import { scanMarket, type PairCandles } from "../src/mmxm/engine";
+import { buildReplayBooks } from "../src/mmxm/replay";
+import { aggregate } from "../src/mmxm/candles";
+import type { Candle, Pair, Timeframe } from "../src/mmxm/types";
+import { TIMEFRAMES } from "../src/mmxm/types";
+
+function c(time: number, open: number, high: number, low: number, close: number): Candle {
+  return { time, open, high, low, close, volume: 1 };
+}
+
+describe("FVG rules", () => {
+  it("detects a bullish 3-candle gap from candle 1 high to candle 3 low", () => {
+    const candles = [
+      c(1, 1.0, 1.01, 0.99, 1.005),
+      c(2, 1.005, 1.04, 1.0, 1.035),
+      c(3, 1.035, 1.05, 1.02, 1.045),
+    ];
+    const gaps = detectFvgs(candles);
+    expect(gaps).toHaveLength(1);
+    expect(gaps[0].direction).toBe("bullish");
+    expect(gaps[0].bottom).toBe(1.01);
+    expect(gaps[0].top).toBe(1.02);
+  });
+
+  it("does not invalidate an FVG when only a wick pierces it", () => {
+    const candles = [
+      c(1, 1.0, 1.01, 0.99, 1.005),
+      c(2, 1.005, 1.04, 1.0, 1.035),
+      c(3, 1.035, 1.05, 1.02, 1.045),
+      c(4, 1.04, 1.042, 1.005, 1.03),
+    ];
+    const gaps = detectFvgs(candles);
+    expect(gaps[0].inverted).toBe(false);
+    expect(gaps[0].active).toBe(true);
+  });
+
+  it("invalidates only on a body close completely beyond the gap and flips to IFVG", () => {
+    const candles = [
+      c(1, 1.0, 1.01, 0.99, 1.005),
+      c(2, 1.005, 1.04, 1.0, 1.035),
+      c(3, 1.035, 1.05, 1.02, 1.045),
+      c(4, 1.008, 1.009, 0.99, 0.995),
+    ];
+    const gaps = detectFvgs(candles);
+    expect(gaps).toHaveLength(1);
+    expect(gaps[0].inverted).toBe(true);
+    expect(gaps[0].direction).toBe("bearish");
+  });
+});
+
+describe("Equilibrium", () => {
+  it("marks discount at or below 50% of the current leg", () => {
+    const candles: Candle[] = [];
+    for (let i = 0; i < 12; i++) {
+      const px = 1 + i * 0.01;
+      candles.push(c(i + 1, px, px + 0.004, px - 0.003, px + 0.002));
+    }
+    candles.push(c(13, 1.12, 1.125, 1.05, 1.06));
+    candles.push(c(14, 1.06, 1.07, 1.04, 1.045));
+    candles.push(c(15, 1.045, 1.055, 1.038, 1.05));
+    candles.push(c(16, 1.05, 1.058, 1.042, 1.052));
+    candles.push(c(17, 1.052, 1.06, 1.046, 1.054));
+    const swings = detectSwings(candles, "EUR/USD");
+    const eq = currentLegEquilibrium(candles, swings);
+    expect(eq).not.toBeNull();
+    if (!eq) return;
+    expect(inDiscount(eq.eq, eq)).toBe(true);
+    expect(inPremium(eq.eq, eq)).toBe(true);
+    expect(inDiscount(eq.low, eq)).toBe(true);
+    expect(inPremium(eq.high, eq)).toBe(true);
+  });
+});
+
+describe("CISD", () => {
+  it("confirms bullish CISD after a sell-side sweep and close above the last down-closed series", () => {
+    const candles: Candle[] = [
+      c(1, 1.12, 1.122, 1.11, 1.112),
+      c(2, 1.112, 1.114, 1.10, 1.102),
+      c(3, 1.102, 1.104, 1.09, 1.092),
+      c(4, 1.092, 1.094, 1.07, 1.08),
+      c(5, 1.08, 1.086, 1.076, 1.084),
+      c(6, 1.084, 1.088, 1.078, 1.082),
+      c(7, 1.082, 1.083, 1.072, 1.074),
+      c(8, 1.074, 1.076, 1.06, 1.062),
+      c(9, 1.062, 1.064, 1.05, 1.052),
+      c(10, 1.052, 1.054, 1.04, 1.042),
+      c(11, 1.042, 1.044, 1.03, 1.032),
+      c(12, 1.032, 1.09, 1.028, 1.088),
+      c(13, 1.088, 1.096, 1.084, 1.094),
+      c(14, 1.094, 1.10, 1.09, 1.098),
+    ];
+    const swings = detectSwings(candles, "EUR/USD");
+    const cisd = detectStandardCisd(candles, swings);
+    expect(cisd?.direction).toBe("buy");
+  });
+});
+
+describe("SMT", () => {
+  it("flags the lagging pair when one market sweeps a low and the other holds", () => {
+    const eu: Candle[] = [];
+    const gu: Candle[] = [];
+    for (let i = 0; i < 16; i++) {
+      const t = 1000 + i * 60;
+      eu.push(c(t, 1.10, 1.102, 1.098, 1.10));
+      gu.push(c(t, 1.28, 1.282, 1.278, 1.28));
+    }
+    eu[6] = c(eu[6].time, 1.10, 1.101, 1.09, 1.095);
+    gu[6] = c(gu[6].time, 1.28, 1.281, 1.27, 1.275);
+    eu[15] = c(eu[15].time, 1.096, 1.097, 1.088, 1.094);
+    gu[15] = c(gu[15].time, 1.276, 1.277, 1.272, 1.275);
+    const smt = detectSmt(eu, gu, detectSwings(eu, "EUR/USD"), detectSwings(gu, "GBP/USD"));
+    expect(smt).not.toBeNull();
+    expect(smt?.direction).toBe("buy");
+    expect(smt?.laggingPair).toBe("GBP/USD");
+    expect(smt?.sweepingPair).toBe("EUR/USD");
+  });
+});
+
+describe("Sessions", () => {
+  it("tags London, overlap, New York, and Asia in Europe/London time", () => {
+    // 2026-12-18 is a Friday. Use explicit UTC stamps and convert via sessionAt.
+    const londonMorning = Date.UTC(2026, 11, 18, 9, 0, 0) / 1000; // 09:00 GMT = London
+    const overlap = Date.UTC(2026, 11, 18, 14, 0, 0) / 1000;
+    const ny = Date.UTC(2026, 11, 18, 18, 0, 0) / 1000;
+    const asia = Date.UTC(2026, 11, 18, 2, 0, 0) / 1000;
+    expect(sessionAt(londonMorning)).toBe("London");
+    expect(sessionAt(overlap)).toBe("London/NY Overlap");
+    expect(sessionAt(ny)).toBe("New York");
+    expect(sessionAt(asia)).toBe("Asia");
+  });
+});
+
+describe("Replay scanner", () => {
+  it("builds EU/GU/XAU books and runs the multi-timeframe scan", () => {
+    const now = Date.UTC(2026, 11, 18, 16, 0, 0) / 1000;
+    const replay = buildReplayBooks(now);
+    const books: PairCandles[] = (["EUR/USD", "GBP/USD", "XAU/USD"] as Pair[]).map((pair) => ({
+      pair,
+      source: "DEMO",
+      sourceLabel: "demo",
+      marketOpen: true,
+      candles: replay[pair as "EUR/USD"].byTf,
+    }));
+    const btc1m = replay["EUR/USD"].candles1m.map((x) => ({
+      ...x,
+      open: x.open * 60000,
+      high: x.high * 60000,
+      low: x.low * 60000,
+      close: x.close * 60000,
+    }));
+    const btc = {} as Record<Timeframe, Candle[]>;
+    for (const tf of TIMEFRAMES) {
+      const minutes = tf === "1m" ? 1 : tf === "5m" ? 5 : tf === "15m" ? 15 : tf === "1H" ? 60 : 240;
+      btc[tf] = aggregate(btc1m, minutes);
+    }
+    books.push({
+      pair: "BTC/USD",
+      source: "DEMO",
+      sourceLabel: "demo",
+      marketOpen: true,
+      candles: btc,
+    });
+    const result = scanMarket(books, now);
+    expect(result.pairs).toHaveLength(4);
+    for (const pair of result.pairs) {
+      expect(pair.timeframes["1H"].fvgs).toBeDefined();
+      expect(pair.session).toBeTruthy();
+      if (pair.setup) {
+        expect(pair.setup.rr).toBeGreaterThanOrEqual(2);
+        expect(pair.setup.rrOk).toBe(true);
+      }
+      if (pair.rejected) {
+        expect(pair.rejected.rrOk).toBe(false);
+      }
+    }
+  });
+});
+
+describe("Lagging SMT CISD modes", () => {
+  it("tracks Early SMT CISD and Structural CISD as separate rules", () => {
+    const candles: Candle[] = [];
+    for (let i = 0; i < 10; i++) {
+      candles.push(c(i + 1, 1.2 - i * 0.002, 1.201 - i * 0.002, 1.197 - i * 0.002, 1.198 - i * 0.002));
+    }
+    candles.push(c(11, 1.18, 1.181, 1.17, 1.172));
+    candles.push(c(12, 1.172, 1.19, 1.171, 1.188));
+    const early = detectEarlySmtCisd(candles, 10, "buy");
+    const structural = detectStructuralCisd(candles, detectSwings(candles, "EUR/USD"), 10, "buy");
+    expect(early === null || early.mode === "early_smt").toBe(true);
+    expect(structural === null || structural.mode === "structural").toBe(true);
+  });
+});

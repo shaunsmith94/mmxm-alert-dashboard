@@ -1,0 +1,290 @@
+import { useEffect, useMemo, useRef, useState } from "react";
+import type { ChartPayload, CisdMode, DashboardState, Direction, Grade, Pair, PairScan, Session, Timeframe, TradePlan } from "../../src/mmxm/types";
+import { PAIRS, TIMEFRAMES } from "../../src/mmxm/types";
+import { fetchChart, fetchState, scanNow, sendTestTelegram } from "./api";
+import { ChartPanel } from "./ChartPanel";
+import { cisdLabel, px } from "./format";
+import { PLAYBOOK } from "./playbook";
+
+type CisdFilter = "both" | CisdMode;
+
+function SetupCard({ pair, plan }: { pair: Pair; plan: TradePlan }) {
+  return (
+    <div className={`setup ${plan.direction}`}>
+      <h3>
+        {plan.direction.toUpperCase()} {plan.grade} · {cisdLabel(plan.cisdMode)}
+      </h3>
+      <div className="kv">
+        <span>Entry {px(pair, plan.entryLow)}–{px(pair, plan.entryHigh)}</span>
+        <span>SL {px(pair, plan.stop)}</span>
+        <span>Partial {px(pair, plan.partial)}</span>
+        <span>DOL {px(pair, plan.dol)}</span>
+        <span>RR 1:{plan.rr.toFixed(2)}</span>
+        <span>{plan.session}</span>
+      </div>
+      {plan.rejectedReason && <div className="stay">{plan.rejectedReason}</div>}
+    </div>
+  );
+}
+
+function PairCard({
+  scan,
+  active,
+  onOpen,
+}: {
+  scan: PairScan;
+  active: boolean;
+  onOpen: () => void;
+}) {
+  return (
+    <button className={`card ${active ? "active" : ""}`} onClick={onOpen}>
+      <div className="card-head">
+        <div className="pair">{scan.pair}</div>
+        <div className="price">{px(scan.pair, scan.price)}</div>
+      </div>
+      <div className="sub">
+        <span className={`pill ${scan.source === "LIVE" ? "live" : "demo"}`}>{scan.source}</span>{" "}
+        {scan.session} · {scan.marketOpen ? "Market open" : "FX weekend / closed"}
+      </div>
+      <div className="sub source-label">{scan.sourceLabel}</div>
+      <div className="align">
+        {TIMEFRAMES.map((tf) => (
+          <span key={tf} className={`pill ${scan.alignment[tf]}`}>
+            {tf} {scan.alignment[tf]}
+          </span>
+        ))}
+      </div>
+      <div className="sub">5m roadblock: {scan.roadblock} — {scan.roadblockReason}</div>
+      {scan.smt && (
+        <div className="sub">
+          SMT {scan.smt.direction} · sweep {scan.smt.sweepingPair} · lagging {scan.smt.laggingPair}
+          {scan.preferLagging ? " · preferred lagging pair" : ""}
+        </div>
+      )}
+      {scan.stayOut && <div className="stay">Stay Out / Chop</div>}
+      {scan.setup && <SetupCard pair={scan.pair} plan={scan.setup} />}
+      {scan.rejected && <SetupCard pair={scan.pair} plan={scan.rejected} />}
+    </button>
+  );
+}
+
+export default function App() {
+  const [state, setState] = useState<DashboardState | null>(null);
+  const [error, setError] = useState<string | null>(null);
+  const [pair, setPair] = useState<Pair>("EUR/USD");
+  const [tf, setTf] = useState<Timeframe>("15m");
+  const [chart, setChart] = useState<ChartPayload | null>(null);
+  const [playbook, setPlaybook] = useState(false);
+  const [busy, setBusy] = useState(false);
+  const [pairFilter, setPairFilter] = useState<"all" | Pair>("all");
+  const [dirFilter, setDirFilter] = useState<"all" | Direction>("all");
+  const [gradeFilter, setGradeFilter] = useState<"all" | Grade>("all");
+  const [sessionFilter, setSessionFilter] = useState<"all" | Session>("all");
+  const [cisdFilter, setCisdFilter] = useState<CisdFilter>("both");
+  const chartSection = useRef<HTMLElement>(null);
+
+  const load = async () => {
+    try {
+      const next = await fetchState();
+      setState(next);
+      setError(null);
+    } catch (err) {
+      setError(err instanceof Error ? err.message : "Desk unavailable");
+    }
+  };
+
+  useEffect(() => {
+    load();
+    const id = setInterval(load, 8000);
+    return () => clearInterval(id);
+  }, []);
+
+  useEffect(() => {
+    fetchChart(pair, tf)
+      .then(setChart)
+      .catch(() => setChart(null));
+  }, [pair, tf, state?.generatedAt]);
+
+  const signals = useMemo(() => {
+    const rows = state?.signals ?? [];
+    return rows.filter((s) => {
+      if (pairFilter !== "all" && s.pair !== pairFilter) return false;
+      if (dirFilter !== "all" && s.direction !== dirFilter) return false;
+      if (gradeFilter !== "all" && s.grade !== gradeFilter) return false;
+      if (sessionFilter !== "all" && s.session !== sessionFilter) return false;
+      if (cisdFilter === "early_smt" && s.cisdMode !== "early_smt") return false;
+      if (cisdFilter === "structural" && s.cisdMode !== "structural") return false;
+      return true;
+    });
+  }, [state, pairFilter, dirFilter, gradeFilter, sessionFilter, cisdFilter]);
+
+  return (
+    <div className="app">
+      <header className="topbar">
+        <div className="brand">
+          <h1>MMXM Buy/Sell Desk</h1>
+          <p>Shaun Smith · pure Market Maker Model · no outside indicators</p>
+        </div>
+        <div className="actions">
+          <button
+            className="btn primary"
+            disabled={busy}
+            onClick={async () => {
+              setBusy(true);
+              try {
+                setState(await scanNow());
+              } finally {
+                setBusy(false);
+              }
+            }}
+          >
+            Scan Now
+          </button>
+          <button
+            className="btn"
+            onClick={async () => {
+              const result = await sendTestTelegram();
+              alert(
+                result.telegram === "skipped"
+                  ? "Test alert logged. Add TELEGRAM_BOT_TOKEN and TELEGRAM_CHAT_ID to send it to Telegram."
+                  : `Test alert ${result.telegram}.`,
+              );
+            }}
+          >
+            Send Test Telegram Alert
+          </button>
+          <button className="btn" onClick={() => setPlaybook(true)}>
+            Playbook
+          </button>
+        </div>
+      </header>
+
+      {state?.demoBanner && <div className="banner">{state.demoBanner}</div>}
+      {error && <div className="banner">{error}</div>}
+
+      <div className="meta-row">
+        <span className="pill">{state?.londonTime ?? "Loading London clock…"}</span>
+        <span className="pill">{state?.session ?? "Session"}</span>
+        <span className={`pill ${state?.oandaConfigured ? "live" : "demo"}`}>
+          OANDA {state?.oandaConfigured ? "configured" : "not set"}
+        </span>
+        <span className={`pill ${state?.telegramConfigured ? "live" : "demo"}`}>
+          Telegram {state?.telegramConfigured ? "configured" : "in-app only"}
+        </span>
+      </div>
+
+      <div className="grid">
+        {(state?.pairs ?? []).map((scan) => (
+          <PairCard
+            key={scan.pair}
+            scan={scan}
+            active={pair === scan.pair}
+            onOpen={() => {
+              setPair(scan.pair);
+              if (window.matchMedia("(max-width: 859px)").matches) {
+                chartSection.current?.scrollIntoView({ behavior: "smooth", block: "start" });
+              }
+            }}
+          />
+        ))}
+      </div>
+
+      <section className="section" ref={chartSection} id="chart">
+        <h2>Interactive chart</h2>
+        <div className="tf-row">
+          {TIMEFRAMES.map((item) => (
+            <button key={item} className={`btn ${tf === item ? "active" : ""}`} onClick={() => setTf(item)}>
+              {item}
+            </button>
+          ))}
+        </div>
+        <ChartPanel chart={chart} />
+      </section>
+
+      <section className="section">
+        <h2>Signal feed</h2>
+        <div className="filters">
+          <select value={pairFilter} onChange={(e) => setPairFilter(e.target.value as "all" | Pair)}>
+            <option value="all">All pairs</option>
+            {PAIRS.map((p) => (
+              <option key={p}>{p}</option>
+            ))}
+          </select>
+          <select value={dirFilter} onChange={(e) => setDirFilter(e.target.value as "all" | Direction)}>
+            <option value="all">Buy & Sell</option>
+            <option value="buy">Buy</option>
+            <option value="sell">Sell</option>
+          </select>
+          <select value={gradeFilter} onChange={(e) => setGradeFilter(e.target.value as "all" | Grade)}>
+            <option value="all">All grades</option>
+            <option value="A">A</option>
+            <option value="A+">A+</option>
+            <option value="A++">A++</option>
+          </select>
+          <select value={sessionFilter} onChange={(e) => setSessionFilter(e.target.value as "all" | Session)}>
+            <option value="all">All sessions</option>
+            <option>Asia</option>
+            <option>London</option>
+            <option>New York</option>
+            <option>London/NY Overlap</option>
+          </select>
+          <select value={cisdFilter} onChange={(e) => setCisdFilter(e.target.value as CisdFilter)}>
+            <option value="both">Both CISD modes</option>
+            <option value="early_smt">Early SMT CISD (Vid 10)</option>
+            <option value="structural">Structural CISD (Vid 4)</option>
+          </select>
+        </div>
+        <div className="feed">
+          {signals.length === 0 && <div className="feed-item">No setups match the current filters.</div>}
+          {signals.map((plan) => (
+            <div key={plan.id} className="feed-item">
+              <strong>
+                {plan.pair} {plan.direction.toUpperCase()} {plan.grade}
+              </strong>
+              <div className="sub">
+                {cisdLabel(plan.cisdMode)} · {plan.session} · RR 1:{plan.rr.toFixed(2)}
+                {plan.rrOk ? "" : " · flagged under 1:2"}
+              </div>
+            </div>
+          ))}
+        </div>
+      </section>
+
+      <section className="section">
+        <h2>Alert history</h2>
+        <div className="feed">
+          {(state?.alerts ?? []).length === 0 && <div className="feed-item">No alerts yet.</div>}
+          {(state?.alerts ?? []).map((alert) => (
+            <div key={alert.id} className="feed-item">
+              <strong>
+                {alert.pair} · {alert.telegram}
+              </strong>
+              <pre>{alert.message}</pre>
+            </div>
+          ))}
+        </div>
+      </section>
+
+      {playbook && (
+        <div className="drawer-backdrop" onClick={() => setPlaybook(false)}>
+          <aside className="drawer" onClick={(e) => e.stopPropagation()}>
+            <button className="btn" onClick={() => setPlaybook(false)}>
+              Close
+            </button>
+            <h2>MMXM playbook</h2>
+            {PLAYBOOK.map((section) => (
+              <div key={section.title}>
+                <h3>{section.title}</h3>
+                <ul>
+                  {section.items.map((item) => (
+                    <li key={item}>{item}</li>
+                  ))}
+                </ul>
+              </div>
+            ))}
+          </aside>
+        </div>
+      )}
+    </div>
+  );
+}
