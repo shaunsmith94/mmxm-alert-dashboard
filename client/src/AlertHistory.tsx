@@ -16,6 +16,8 @@ function LevelChips({ alert, snapshot }: { alert: AlertRecord; snapshot: AlertSn
     ["DOL runner (TP2)", px(pair, plan.dol), LEVEL_COLOR.runner],
   ];
   if (snapshot) {
+    const eq = snapshot.levels.find((l) => l.key === "eq");
+    if (eq) items.push([eq.label, px(pair, eq.price), LEVEL_COLOR.eq]);
     const swept = snapshot.levels.find((l) => l.key === "swept");
     const cisd = snapshot.levels.find((l) => l.key === "cisd");
     if (swept) items.push([swept.label, px(pair, swept.price), LEVEL_COLOR.swept]);
@@ -27,6 +29,21 @@ function LevelChips({ alert, snapshot }: { alert: AlertRecord; snapshot: AlertSn
         <div key={label} className="lvl" style={{ borderLeftColor: color }}>
           <span>{label}</span>
           <strong>{value}</strong>
+        </div>
+      ))}
+    </div>
+  );
+}
+
+function Validations({ snapshot }: { snapshot: AlertSnapshot }) {
+  const list = snapshot.validations ?? [];
+  if (!list.length) return null;
+  return (
+    <div className="validations" aria-label="Validation checks">
+      {list.map((v) => (
+        <div key={v.key} className={"vbadge " + (v.ok ? "ok" : "bad") + " " + v.key} title={v.detail}>
+          <span className="vmark">{v.ok ? "✓" : "✗"}</span>
+          <span>{v.label}</span>
         </div>
       ))}
     </div>
@@ -150,6 +167,7 @@ function AlertDetail({ alert }: { alert: AlertRecord }) {
               ))}
             </div>
           )}
+          <Validations snapshot={snapshot} />
           <SnapshotChart snapshot={snapshot} />
           <Timeline snapshot={snapshot} />
         </>

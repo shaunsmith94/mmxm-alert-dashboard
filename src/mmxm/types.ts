@@ -76,8 +76,17 @@ export interface SmtEvent {
   time: number;
   sweepingPair: Pair;
   laggingPair: Pair;
+  /** Swing price the lagging pair failed to sweep. */
   level: number;
   kind: "high" | "low";
+  /** Timeframe the divergence was detected on (time is that bar's open). */
+  timeframe?: "5m" | "15m";
+  /** The sweeping pair's own swing price that it took out. */
+  sweptLevel?: number;
+  /** Sweeping pair's high/low on the divergence bar. */
+  sweepExtreme?: number;
+  /** Lagging pair's high/low on the divergence bar (it held short of the level). */
+  laggingExtreme?: number;
 }
 
 export interface TurtleSoup {
@@ -119,6 +128,24 @@ export interface TradeTrigger {
   cisd: { time: number; close: number; level: number; mode: CisdMode };
   /** Swing price the protected stop loss sits beyond. */
   protectedSwing: number;
+  /** SMT divergence aligned with this setup, when evident (EUR/USD vs GBP/USD only). */
+  smt: {
+    time: number;
+    timeframe: "5m" | "15m";
+    direction: Direction;
+    kind: "high" | "low";
+    sweepingPair: Pair;
+    laggingPair: Pair;
+    /** True when this setup's pair is the lagging (held) pair. */
+    thisIsLagging: boolean;
+    sweptLevel: number | null;
+    sweepExtreme: number | null;
+    laggingExtreme: number | null;
+    heldLevel: number;
+    /** 1m candle on this pair's chart that made the extreme inside the divergence bar. */
+    candleTime: number | null;
+    candlePrice: number | null;
+  } | null;
   fvg: {
     startTime: number;
     middleTime: number;
@@ -140,6 +167,10 @@ export interface TradeTrigger {
     zone: "discount" | "premium" | "equilibrium" | null;
     dealingPrice: number;
     m15Note: string | null;
+    /** Which timeframe's dealing range validated premium/discount. */
+    eqSource: "1H" | "15m" | null;
+    /** 1m candle that last traded through the 50% EQ (the rebalance), if inside the 1m data. */
+    eqTouchTime: number | null;
   };
 }
 
@@ -164,7 +195,7 @@ export interface TradePlan {
   trigger?: TradeTrigger;
 }
 
-export type MarkerRole = "sweep" | "delivery_series" | "cisd" | "displacement" | "fvg_inversion" | "entry";
+export type MarkerRole = "sweep" | "smt" | "eq" | "delivery_series" | "cisd" | "displacement" | "fvg_inversion" | "entry";
 
 export interface SnapshotMarker {
   /** 1-based number shown on the chart and in the legend. */
@@ -179,7 +210,7 @@ export interface SnapshotMarker {
   onChart: boolean;
 }
 
-export type SnapshotLevelKey = "entry_low" | "entry_high" | "sl" | "partial" | "runner" | "swept" | "cisd";
+export type SnapshotLevelKey = "eq" | "entry_low" | "entry_high" | "sl" | "partial" | "runner" | "swept" | "cisd";
 
 export interface SnapshotLevel {
   key: SnapshotLevelKey;
@@ -201,6 +232,13 @@ export interface SnapshotReason {
   detail: string;
 }
 
+export interface SnapshotValidation {
+  key: "eq" | "smt";
+  ok: boolean;
+  label: string;
+  detail: string;
+}
+
 /** Chart + annotation snapshot captured at the moment a verified setup alerts. */
 export interface AlertSnapshot {
   version: 1;
@@ -211,6 +249,8 @@ export interface AlertSnapshot {
   timeframe: Timeframe;
   /** Higher-timeframe context lines (1H / 15m / dealing range) for the header. */
   htfContext: string[];
+  /** 50% EQ premium/discount and SMT checks shown as badges (absent on older snapshots). */
+  validations?: SnapshotValidation[];
   candles: Candle[];
   markers: SnapshotMarker[];
   levels: SnapshotLevel[];

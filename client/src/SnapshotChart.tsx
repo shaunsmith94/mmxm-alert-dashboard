@@ -19,10 +19,12 @@ import type { AlertSnapshot, MarkerRole, SnapshotLevel, SnapshotZone } from "../
 
 export const ROLE_COLOR: Record<MarkerRole, string> = {
   sweep: "#f0c14b",
+  smt: "#22d3ee",
+  eq: "#e879f9",
   delivery_series: "#ff9f43",
   cisd: "#4da3ff",
-  displacement: "#c084fc",
-  fvg_inversion: "#f472b6",
+  displacement: "#a78bfa",
+  fvg_inversion: "#f9a8d4",
   entry: "#e8eef6",
 };
 
@@ -34,6 +36,7 @@ export const LEVEL_COLOR: Record<string, string> = {
   runner: "#f0c14b",
   swept: "#f0c14b",
   cisd: "#4da3ff",
+  eq: "#e879f9",
 };
 
 const LEVEL_TITLE: Record<string, string> = {
@@ -44,6 +47,7 @@ const LEVEL_TITLE: Record<string, string> = {
   runner: "TP2 DOL",
   swept: "Swept",
   cisd: "CISD",
+  eq: "50% EQ",
 };
 
 interface DrawTarget {
@@ -172,9 +176,17 @@ export function SnapshotChart({ snapshot }: { snapshot: AlertSnapshot }) {
       const lo = Math.min(...candles.map((c) => c.low));
       const hi = Math.max(...candles.map((c) => c.high));
       const span = Math.max(hi - lo, 1e-9);
-      const inScale = snapshot.levels.filter(
+      const baseScale = snapshot.levels.filter(
         (l) => ["sl", "partial", "entry_high", "entry_low"].includes(l.key) || (l.key === "runner" && Math.abs(l.price - (hi + lo) / 2) <= span * 2.2),
       );
+      // 50% EQ joins the scale only when it is near/inside the setup's range, so it never squashes the candles.
+      const sp = [lo, hi, ...baseScale.map((l) => l.price)];
+      const rLo = Math.min(...sp);
+      const rHi = Math.max(...sp);
+      const pad = (rHi - rLo) * 0.15;
+      const eqLevel = snapshot.levels.find((l) => l.key === "eq");
+      const eqNear = Boolean(eqLevel && eqLevel.price >= rLo - pad && eqLevel.price <= rHi + pad);
+      const inScale = eqNear && eqLevel ? [...baseScale, eqLevel] : baseScale;
       series.applyOptions({
         autoscaleInfoProvider: (original: () => AutoscaleInfo | null) => {
           const base = original();
@@ -193,6 +205,18 @@ export function SnapshotChart({ snapshot }: { snapshot: AlertSnapshot }) {
       series.attachPrimitive(new ZonesPrimitive(snapshot.zones, snapshot.direction));
 
       const addLine = (l: SnapshotLevel) => {
+        if (l.key === "eq") {
+          if (!eqNear) return;
+          series.createPriceLine({
+            price: l.price,
+            color: LEVEL_COLOR.eq,
+            lineWidth: 1,
+            lineStyle: 3,
+            axisLabelVisible: true,
+            title: "50% EQ",
+          });
+          return;
+        }
         const minor = l.key === "swept" || l.key === "cisd";
         series.createPriceLine({
           price: l.price,

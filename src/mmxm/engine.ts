@@ -158,6 +158,7 @@ function buildPlan(args: {
   m1Candles: Candle[];
   h1Candles: Candle[];
   m15Note: string | null;
+  smt: SmtEvent | null;
 }): TradePlan | null {
   const gap = pickEntryGap(args.m1, args.direction);
   if (!gap) return null;
@@ -208,6 +209,7 @@ function buildPlan(args: {
   ].join("|");
 
   const trigger = buildTrigger({
+    pair: args.pair,
     direction: args.direction,
     cisd: args.cisd,
     gap,
@@ -218,6 +220,9 @@ function buildPlan(args: {
     dealingPrice,
     protectedSwing,
     m15Note: args.m15Note,
+    eq,
+    eqSource: args.h1.equilibrium ? "1H" : args.m15.equilibrium ? "15m" : null,
+    smt: args.smt,
   });
 
   return {
@@ -338,6 +343,7 @@ export function scanPair(
         cisd: m1Trigger.cisd,
         m1Candles: data.candles["1m"],
         h1Candles: data.candles["1H"],
+        smt: data.pair === "EUR/USD" || data.pair === "GBP/USD" ? smt : null,
         m15Note: m15Parts.length ? "15m/5m confirmation: " + m15Parts.join(", ") : null,
       });
       if (plan) {
@@ -382,9 +388,9 @@ export function scanMarket(
     const gu5 = analyzeTimeframe(gu.candles["5m"], "GBP/USD", "5m", null, null).swings;
     const eu15 = analyzeTimeframe(eu.candles["15m"], "EUR/USD", "15m", null, null).swings;
     const gu15 = analyzeTimeframe(gu.candles["15m"], "GBP/USD", "15m", null, null).swings;
-    smt =
-      detectSmt(eu.candles["5m"], gu.candles["5m"], eu5, gu5) ??
-      detectSmt(eu.candles["15m"], gu.candles["15m"], eu15, gu15);
+    const s5 = detectSmt(eu.candles["5m"], gu.candles["5m"], eu5, gu5);
+    const s15 = s5 ? null : detectSmt(eu.candles["15m"], gu.candles["15m"], eu15, gu15);
+    smt = s5 ? { ...s5, timeframe: "5m" } : s15 ? { ...s15, timeframe: "15m" } : null;
   }
   const pairs = books.map((book) => {
     const pairSmt = book.pair === "EUR/USD" || book.pair === "GBP/USD" ? smt : smt;

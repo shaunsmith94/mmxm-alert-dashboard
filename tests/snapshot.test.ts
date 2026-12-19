@@ -102,10 +102,10 @@ describe("alert snapshot on a real replay setup", () => {
       expect(level("partial")).toBe(plan.partial);
       expect(level("runner")).toBe(plan.dol);
 
-      // Marker sides alternate when candles are close, so labels don't stack.
+      // Markers on different candles within 10 bars never share a side (same-candle markers stack).
       for (const a of snap.markers) {
         for (const b of snap.markers) {
-          if (a.n < b.n && a.position === b.position) {
+          if (a.n < b.n && a.position === b.position && a.time !== b.time) {
             expect(Math.abs(a.time - b.time)).toBeGreaterThanOrEqual(10 * 60);
           }
         }
@@ -123,6 +123,120 @@ describe("alert snapshot on a real replay setup", () => {
       expect(JSON.stringify(snap).length).toBeLessThan(40_000);
     });
   }
+
+  it("adds a 50% EQ line, validation badge and numbered EQ marker for every replay setup", () => {
+    for (const { plan } of setups) {
+      const candles1m = books.find((b) => b.pair === plan.pair)!.candles["1m"];
+      const snap = buildAlertSnapshot(plan, candles1m, now)!;
+      const h = plan.trigger!.htf;
+      expect(h.eq).not.toBeNull();
+      const line = snap.levels.find((l) => l.key === "eq")!;
+      expect(line.price).toBe(h.eq);
+      const buy = plan.direction === "buy";
+      expect(h.zone).toBe(buy ? "discount" : "premium");
+      // The zone the setup was validated in is on the correct side of EQ.
+      if (buy) expect(h.dealingPrice).toBeLessThanOrEqual(h.eq!);
+      else expect(h.dealingPrice).toBeGreaterThanOrEqual(h.eq!);
+      expect(h.eq).toBeGreaterThan(h.eqLow!);
+      expect(h.eq).toBeLessThan(h.eqHigh!);
+      expect(h.eq).toBeCloseTo((h.eqLow! + h.eqHigh!) / 2, 8);
+
+      const v = snap.validations!.find((x) => x.key === "eq")!;
+      expect(v.ok).toBe(true);
+      expect(v.label).toContain(buy ? "discount" : "premium");
+
+      const eqMarker = snap.markers.find((m) => m.role === "eq")!;
+      expect(eqMarker).toBeDefined();
+      expect(eqMarker.onChart).toBe(true);
+      expect(eqMarker.price).toBe(h.eq);
+      expect(eqMarker.detail).toContain("50% EQ");
+      const c = snap.candles.find((x) => x.time === eqMarker.time)!;
+      expect(c).toBeDefined();
+      // Marker sits on a candle that traded through EQ, or on a sweep that printed in the validating zone.
+      const touches = c.low <= h.eq! && c.high >= h.eq!;
+      const sweepInZone = eqMarker.time === plan.trigger!.sweep.time && (buy ? plan.trigger!.sweep.price < h.eq! : plan.trigger!.sweep.price > h.eq!);
+      expect(touches || sweepInZone).toBe(true);
+
+      const reason = snap.reasons.find((r) => r.title === "50% EQ validation")!;
+      expect(reason.detail).toContain(buy ? "discount" : "premium");
+      expect(reason.detail).toContain("valid");
+    }
+  });
+
+  it("adds an SMT divergence marker only when SMT is evident for the setup", () => {
+    const withSmt = setups.filter((s) => s.plan.trigger!.smt);
+    const without = setups.filter((s) => !s.plan.trigger!.smt);
+    expect(withSmt.length).toBeGreaterThan(0);
+    expect(without.length).toBeGreaterThan(0);
+
+    for (const { plan } of withSmt) {
+      expect(plan.pair === "EUR/USD" || plan.pair === "GBP/USD").toBe(true);
+      const sm = plan.trigger!.smt!;
+      const snap = buildAlertSnapshot(plan, books.find((b) => b.pair === plan.pair)!.candles["1m"], now)!;
+      expect(sm.direction).toBe(plan.direction);
+      expect(["EUR/USD", "GBP/USD"]).toContain(sm.sweepingPair);
+      expect(sm.sweepingPair).not.toBe(sm.laggingPair);
+      expect(sm.thisIsLagging).toBe(plan.pair === sm.laggingPair);
+      // The sweeping pair took out its level; the lagging pair stayed short of the level it failed to sweep.
+      if (sm.kind === "low") {
+        expect(sm.sweepExtreme!).toBeLessThan(sm.sweptLevel!);
+        expect(sm.laggingExtreme!).toBeGreaterThanOrEqual(sm.heldLevel);
+      } else {
+        expect(sm.sweepExtreme!).toBeGreaterThan(sm.sweptLevel!);
+        expect(sm.laggingExtreme!).toBeLessThanOrEqual(sm.heldLevel);
+      }
+      const marker = snap.markers.find((m) => m.role === "smt")!;
+      expect(marker).toBeDefined();
+      expect(marker.onChart).toBe(true);
+      expect(marker.time).toBe(sm.candleTime);
+      const bucket = sm.timeframe === "15m" ? 900 : 300;
+      expect(marker.time).toBeGreaterThanOrEqual(sm.time);
+      expect(marker.time).toBeLessThan(sm.time + bucket);
+      expect(marker.detail).toContain(sm.laggingPair);
+      expect(snap.validations!.some((v) => v.key === "smt")).toBe(true);
+      const reason = snap.reasons.find((r) => r.title === "SMT divergence")!;
+      expect(reason.detail).toContain(sm.sweepingPair);
+      expect(reason.detail).toContain(sm.laggingPair);
+      expect(reason.detail).toContain(plan.direction === "buy" ? "Bullish" : "Bearish");
+      // The SMT candle that sits on the sweep candle is placed on the opposite side so labels don't collide.
+      const sweep = snap.markers.find((m) => m.role === "sweep")!;
+      if (sweep.time === marker.time) expect(marker.position).not.toBe(sweep.position);
+    }
+
+    for (const { plan } of without) {
+      const snap = buildAlertSnapshot(plan, books.find((b) => b.pair === plan.pair)!.candles["1m"], now)!;
+      expect(snap.markers.some((m) => m.role === "smt")).toBe(false);
+      expect(snap.validations!.some((v) => v.key === "smt")).toBe(false);
+      expect(snap.reasons.some((r) => r.title === "SMT divergence")).toBe(false);
+    }
+  });
+
+  it("omits SMT and EQ annotations cleanly when the plan has none", () => {
+    const base = setups.find((s) => s.plan.trigger!.smt)!.plan;
+    const stripped: TradePlan = {
+      ...base,
+      trigger: {
+        ...base.trigger!,
+        smt: null,
+        htf: { ...base.trigger!.htf, eq: null, eqHigh: null, eqLow: null, zone: null, eqSource: null, eqTouchTime: null },
+      },
+    };
+    const snap = buildAlertSnapshot(stripped, books.find((b) => b.pair === base.pair)!.candles["1m"], now)!;
+    expect(snap.markers.map((m) => m.role)).not.toContain("smt");
+    expect(snap.markers.map((m) => m.role)).not.toContain("eq");
+    expect(snap.levels.some((l) => l.key === "eq")).toBe(false);
+    expect(snap.validations).toEqual([]);
+    expect(snap.markers.map((m) => m.n)).toEqual(snap.markers.map((_, i) => i + 1));
+  });
+
+  it("only attaches SMT that points the same way as the setup", () => {
+    for (const { plan, scan } of setups) {
+      if (plan.trigger!.smt) {
+        expect(scan.smt).not.toBeNull();
+        expect(scan.smt!.direction).toBe(plan.direction);
+      }
+    }
+  });
 
   it("older plans without trigger details yield no snapshot but still produce reasons", () => {
     const { trigger: _t, ...legacy } = setups[0].plan;

@@ -94,6 +94,19 @@ export function detectSmt(
     }
   }
 
+  if (latest) {
+    const row = window.find((r) => r.time === latest!.time);
+    if (row) {
+      const euSweeps = latest.sweepingPair === "EUR/USD";
+      const sweepC = euSweeps ? row.a : row.b;
+      const lagC = euSweeps ? row.b : row.a;
+      const high = latest.kind === "high";
+      const swing = high ? (euSweeps ? euHigh : guHigh) : euSweeps ? euLow : guLow;
+      latest.sweptLevel = swing?.price;
+      latest.sweepExtreme = high ? sweepC.high : sweepC.low;
+      latest.laggingExtreme = high ? lagC.high : lagC.low;
+    }
+  }
   return latest;
 }
 

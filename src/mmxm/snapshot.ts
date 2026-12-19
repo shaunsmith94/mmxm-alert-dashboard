@@ -5,11 +5,14 @@ import type {
   CisdEvent,
   CisdMode,
   Direction,
+  Equilibrium,
   FairValueGap,
   Pair,
   SnapshotLevel,
   SnapshotMarker,
   SnapshotReason,
+  SnapshotValidation,
+  SmtEvent,
   SnapshotZone,
   Swing,
   TimeframeState,
@@ -66,8 +69,12 @@ export function buildTrigger(args: {
   dealingPrice: number;
   protectedSwing: number;
   m15Note: string | null;
+  pair: Pair;
+  eq: Equilibrium | null;
+  eqSource: "1H" | "15m" | null;
+  smt: SmtEvent | null;
 }): TradeTrigger | null {
-  const { direction, cisd, gap, m1Candles: c, m1, h1, h1Candles } = args;
+  const { direction, cisd, gap, m1Candles: c, m1, h1, h1Candles, eq } = args;
   const sweepC = c[cisd.sweepIndex];
   const confirmC = c[cisd.confirmIndex];
   const g1 = c[gap.startIndex];
@@ -91,6 +98,46 @@ export function buildTrigger(args: {
       level: cisd.level,
     };
   }
+  // 50% EQ: zone is judged on the price the engine used for validation, not the latest 1H close.
+  let zone: "discount" | "premium" | "equilibrium" | null = null;
+  let eqTouchTime: number | null = null;
+  if (eq) {
+    zone = args.dealingPrice < eq.eq ? "discount" : args.dealingPrice > eq.eq ? "premium" : "equilibrium";
+    for (let i = Math.min(cisd.confirmIndex, c.length - 1); i >= Math.max(0, cisd.confirmIndex - 600); i--) {
+      if (c[i].low <= eq.eq && c[i].high >= eq.eq) {
+        eqTouchTime = c[i].time;
+        break;
+      }
+    }
+  }
+
+  // SMT divergence: only when it points the same way as this setup.
+  let smt: TradeTrigger["smt"] = null;
+  const ev = args.smt;
+  if (ev && ev.direction === direction && ev.timeframe) {
+    const bucket = ev.timeframe === "15m" ? 900 : 300;
+    const inBar = c.filter((x) => x.time >= ev.time && x.time < ev.time + bucket);
+    let pick: Candle | null = null;
+    for (const x of inBar) {
+      if (!pick || (ev.kind === "high" ? x.high > pick.high : x.low < pick.low)) pick = x;
+    }
+    smt = {
+      time: ev.time,
+      timeframe: ev.timeframe,
+      direction: ev.direction,
+      kind: ev.kind,
+      sweepingPair: ev.sweepingPair,
+      laggingPair: ev.laggingPair,
+      thisIsLagging: args.pair === ev.laggingPair,
+      sweptLevel: ev.sweptLevel ?? null,
+      sweepExtreme: ev.sweepExtreme ?? null,
+      laggingExtreme: ev.laggingExtreme ?? null,
+      heldLevel: ev.level,
+      candleTime: pick?.time ?? null,
+      candlePrice: pick ? (ev.kind === "high" ? pick.high : pick.low) : null,
+    };
+  }
+
   const h1c = h1.cisd;
   const h1Sweep = h1c ? h1Candles[h1c.sweepIndex] : undefined;
   return {
@@ -105,6 +152,7 @@ export function buildTrigger(args: {
     deliverySeries,
     cisd: { time: confirmC.time, close: confirmC.close, level: cisd.level, mode: cisd.mode },
     protectedSwing: args.protectedSwing,
+    smt,
     fvg: {
       startTime: g1.time,
       middleTime: g2.time,
@@ -120,12 +168,14 @@ export function buildTrigger(args: {
       h1SweepPrice: h1Sweep ? (h1c!.direction === "buy" ? h1Sweep.low : h1Sweep.high) : null,
       h1CisdTime: h1c?.confirmTime ?? null,
       h1CisdLevel: h1c?.level ?? null,
-      eqHigh: h1.equilibrium?.high ?? null,
-      eqLow: h1.equilibrium?.low ?? null,
-      eq: h1.equilibrium?.eq ?? null,
-      zone: h1.equilibrium?.zone ?? null,
+      eqHigh: eq?.high ?? null,
+      eqLow: eq?.low ?? null,
+      eq: eq?.eq ?? null,
+      zone,
       dealingPrice: args.dealingPrice,
       m15Note: args.m15Note,
+      eqSource: args.eqSource,
+      eqTouchTime,
     },
   };
 }
@@ -135,6 +185,47 @@ const GRADE_TEXT: Record<string, string> = {
   "A+": "Grade A+ — model plus an iFVG or a matching SMT divergence",
   "A++": "Grade A++ — iFVG plus SMT divergence or 4+ timeframes aligned",
 };
+
+function fmtP(pair: Pair, v: number | null): string {
+  return v === null ? "—" : formatPrice(pair, v);
+}
+
+/** 50% EQ premium/discount validation text (null when the plan has no dealing range). */
+export function eqValidation(plan: TradePlan): { ok: boolean; detail: string; label: string } | null {
+  const t = plan.trigger;
+  const h = t?.htf;
+  if (!t || !h || h.eq === null || h.eqHigh === null || h.eqLow === null || !h.zone) return null;
+  const buy = plan.direction === "buy";
+  const ok = buy ? h.dealingPrice <= h.eq : h.dealingPrice >= h.eq;
+  const f = (v: number) => formatPrice(plan.pair, v);
+  const src = h.eqSource ?? "1H";
+  const side = h.zone === "discount" ? "below" : h.zone === "premium" ? "above" : "at";
+  let detail =
+    src + " dealing range " + f(h.eqLow) + "–" + f(h.eqHigh) + ", 50% EQ " + f(h.eq) + ". Price " + f(h.dealingPrice) + " is " + side +
+    " EQ, so it is in " + h.zone + " — " + (buy ? "buys" : "sells") + " are only taken from " + (buy ? "discount" : "premium") + ": " + (ok ? "valid" : "NOT valid") + ".";
+  if (h.eqTouchTime) detail += " Price last traded through the 50% EQ at " + londonStamp(h.eqTouchTime) + " London (rebalance).";
+  return {
+    ok,
+    detail,
+    label: "50% EQ " + f(h.eq) + " · " + h.zone,
+  };
+}
+
+export function smtDetail(plan: TradePlan): string | null {
+  const s = plan.trigger?.smt;
+  if (!s) return null;
+  const f = (v: number | null) => fmtP(plan.pair, v);
+  const other = s.thisIsLagging ? s.sweepingPair : s.laggingPair;
+  const sw = s.kind === "high" ? "high" : "low";
+  const bias = plan.direction === "buy" ? "Bullish" : "Bearish";
+  return (
+    bias + " SMT on the " + s.timeframe + " bar " + londonStamp(s.time) + " London: " + s.sweepingPair + " swept its " + sw + " " + f(s.sweptLevel) +
+    " (printed " + f(s.sweepExtreme) + ") while " + s.laggingPair + " failed to take out " + f(s.heldLevel) + " (only reached " + f(s.laggingExtreme) + ")." +
+    (s.thisIsLagging
+      ? " " + plan.pair + " is the lagging pair, which holds the true order flow and is preferred."
+      : " " + plan.pair + " is the sweeping pair; " + other + " is the lagging pair.")
+  );
+}
 
 /** Human-readable "why" list. Works from the plan alone so older alerts (no snapshot) can still show it. */
 export function buildReasons(plan: TradePlan): SnapshotReason[] {
@@ -163,18 +254,17 @@ export function buildReasons(plan: TradePlan): SnapshotReason[] {
         `1H swept ${swept} at ${f(h.h1SweepPrice)} (${londonStamp(h.h1SweepTime)}), then CISD closed ${plan.direction === "buy" ? "above" : "below"} ${f(h.h1CisdLevel)} (${londonStamp(h.h1CisdTime)}).`,
       );
     }
-    if (h.eq !== null && h.eqHigh !== null && h.eqLow !== null && h.zone) {
-      parts.push(
-        `Dealing range ${f(h.eqLow)}–${f(h.eqHigh)}, 50% EQ ${f(h.eq)}; price ${f(h.dealingPrice)} is in ${h.zone} (${plan.direction === "buy" ? "buys" : "sells"} only from ${plan.direction === "buy" ? "discount" : "premium"}).`,
-      );
-    }
     if (h.m15Note) parts.push(h.m15Note + ".");
     reasons.push({ title: "HTF context & draw on liquidity", detail: parts.join(" ") });
+    const eqReason = eqValidation(plan);
+    if (eqReason) reasons.push({ title: "50% EQ validation", detail: eqReason.detail });
     reasons.push({
       title: "1m liquidity sweep",
       detail:
         `${londonStamp(t.sweep.time)}: wick ${plan.direction === "buy" ? "low" : "high"} ${f(t.sweep.price)} raided ${t.sweep.kind === "low" ? "sell-side" : "buy-side"} liquidity at ${f(t.sweep.level)}${t.sweep.erl === null ? "" : t.sweep.erl ? " (external range liquidity)" : " (internal range liquidity)"}.`,
     });
+    const smtReason = smtDetail(plan);
+    if (smtReason) reasons.push({ title: "SMT divergence", detail: smtReason });
     const ser = t.deliverySeries;
     reasons.push({
       title: `CISD confirmation — ${cisdModeName(t.cisd.mode)}`,
@@ -252,6 +342,7 @@ export function buildAlertSnapshot(
 
   const last = all.length - 1;
   const triggerTimes = [
+    t.smt?.candleTime ?? t.sweep.time,
     t.sweep.time,
     t.cisd.time,
     t.fvg.startTime,
@@ -290,6 +381,20 @@ export function buildAlertSnapshot(
     price: t.sweep.price,
     position: buy ? "below" : "above",
   });
+  const sm = t.smt;
+  if (sm) {
+    const when = sm.candleTime ?? sm.time;
+    add({
+      role: "smt",
+      label: "SMT divergence",
+      detail:
+        sm.sweepingPair + " swept the " + sm.kind + " " + f(sm.sweptLevel ?? sm.sweepExtreme ?? sm.heldLevel) + " but " + sm.laggingPair +
+        " held " + f(sm.heldLevel) + (sm.laggingExtreme !== null ? " (only reached " + f(sm.laggingExtreme) + ")" : "") + " — " + sm.timeframe + " bar " + londonClock(sm.time),
+      time: when,
+      price: sm.candlePrice ?? sm.sweepExtreme ?? sm.heldLevel,
+      position: buy ? "above" : "below",
+    });
+  }
   add({
     role: "cisd",
     label: `CISD trigger (${t.cisd.mode === "standard" ? "Standard" : t.cisd.mode === "early_smt" ? "Early SMT" : "Structural"})`,
@@ -316,6 +421,32 @@ export function buildAlertSnapshot(
       position: buy ? "above" : "below",
     });
   }
+  const ev = eqValidation(plan);
+  if (ev && t.htf.eq !== null && t.htf.eqHigh !== null && t.htf.eqLow !== null) {
+    const eqP = t.htf.eq;
+    const range = t.htf.eqSource + " dealing range " + f(t.htf.eqLow) + "–" + f(t.htf.eqHigh) + ", 50% EQ " + f(eqP);
+    const zoneWord = buy ? "discount" : "premium";
+    const sweepBeyond = buy ? t.sweep.price < eqP : t.sweep.price > eqP;
+    let eqTime: number | null = null;
+    let eqDetail = "";
+    if (t.htf.eqTouchTime !== null && inWindow(t.htf.eqTouchTime)) {
+      eqTime = t.htf.eqTouchTime;
+      eqDetail = "Last candle to trade through the 50% EQ (" + f(eqP) + ") — the rebalance. " + range + ". Price is now in " + t.htf.zone + " (" + zoneWord + " needed for a " + (buy ? "BUY" : "SELL") + ").";
+    } else if (sweepBeyond) {
+      eqTime = t.sweep.time;
+      eqDetail = "The sweep printed " + f(t.sweep.price) + ", " + (buy ? "below" : "above") + " the 50% EQ " + f(eqP) + " — the raid happened in " + zoneWord + ". " + range + ".";
+    }
+    if (eqTime !== null) {
+      add({
+        role: "eq",
+        label: "50% EQ validation (" + zoneWord + ")",
+        detail: eqDetail,
+        time: eqTime,
+        price: eqP,
+        position: buy ? "above" : "below",
+      });
+    }
+  }
   add({
     role: "entry",
     label: "Alert candle (entry confirmation)",
@@ -332,6 +463,7 @@ export function buildAlertSnapshot(
     { key: "sl", label: "Protected SL", price: plan.stop },
     { key: "partial", label: "Partial TP", price: plan.partial },
     { key: "runner", label: "DOL runner TP", price: plan.dol },
+    ...(t.htf.eq !== null ? [{ key: "eq" as const, label: "50% EQ", price: t.htf.eq }] : []),
     { key: "swept", label: t.cisd.mode === "standard" ? (buy ? "Swept low" : "Swept high") : buy ? "SMT sweep low" : "SMT sweep high", price: t.sweep.level },
     { key: "cisd", label: "CISD level", price: t.cisd.level },
   ];
@@ -363,9 +495,23 @@ export function buildAlertSnapshot(
   if (h.zone && h.eq !== null) htfContext.push(`Price in 1H ${h.zone} (EQ ${f(h.eq)})`);
   if (h.m15Note) htfContext.push(h.m15Note);
 
+  const validations: SnapshotValidation[] = [];
+  const evl = eqValidation(plan);
+  if (evl) validations.push({ key: "eq", ok: evl.ok, label: evl.label, detail: evl.detail });
+  const smtText = smtDetail(plan);
+  if (smtText && t.smt) {
+    validations.push({
+      key: "smt",
+      ok: true,
+      label: "SMT " + t.smt.sweepingPair + " swept / " + t.smt.laggingPair + " held",
+      detail: smtText,
+    });
+  }
+
   return {
     version: 1,
     capturedAt: nowSec,
+    validations,
     pair,
     direction: plan.direction,
     timeframe: t.timeframe,
