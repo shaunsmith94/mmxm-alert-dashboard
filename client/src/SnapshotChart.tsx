@@ -185,7 +185,10 @@ export function SnapshotChart({ snapshot }: { snapshot: AlertSnapshot }) {
       const rHi = Math.max(...sp);
       const pad = (rHi - rLo) * 0.15;
       const eqLevel = snapshot.levels.find((l) => l.key === "eq");
-      const eqNear = Boolean(eqLevel && eqLevel.price >= rLo - pad && eqLevel.price <= rHi + pad);
+      // The current-leg 50% EQ always sits inside the 1m range; an older 1H-range EQ only joins when near.
+      const eqNear = Boolean(
+        eqLevel && (eqLevel.scope === "leg" || (eqLevel.price >= rLo - pad && eqLevel.price <= rHi + pad)),
+      );
       const inScale = eqNear && eqLevel ? [...baseScale, eqLevel] : baseScale;
       series.applyOptions({
         autoscaleInfoProvider: (original: () => AutoscaleInfo | null) => {

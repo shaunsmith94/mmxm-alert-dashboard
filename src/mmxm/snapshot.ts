@@ -1,9 +1,11 @@
 import { formatPrice, sanitizeCandles } from "./candles";
+import { computeCurrentLeg } from "./equilibrium";
 import type {
   AlertSnapshot,
   Candle,
   CisdEvent,
   CisdMode,
+  CurrentLeg,
   Direction,
   Equilibrium,
   FairValueGap,
@@ -140,6 +142,7 @@ export function buildTrigger(args: {
 
   const h1c = h1.cisd;
   const h1Sweep = h1c ? h1Candles[h1c.sweepIndex] : undefined;
+  const leg = computeCurrentLeg(c, direction, cisd.sweepIndex, cisd.confirmIndex);
   return {
     timeframe: "1m",
     sweep: {
@@ -153,6 +156,7 @@ export function buildTrigger(args: {
     cisd: { time: confirmC.time, close: confirmC.close, level: cisd.level, mode: cisd.mode },
     protectedSwing: args.protectedSwing,
     smt,
+    leg,
     fvg: {
       startTime: g1.time,
       middleTime: g2.time,
@@ -190,7 +194,7 @@ function fmtP(pair: Pair, v: number | null): string {
   return v === null ? "—" : formatPrice(pair, v);
 }
 
-/** 50% EQ premium/discount validation text (null when the plan has no dealing range). */
+/** 1H (or 15m) dealing-range premium/discount text — HTF context only, never the current-leg EQ. */
 export function eqValidation(plan: TradePlan): { ok: boolean; detail: string; label: string } | null {
   const t = plan.trigger;
   const h = t?.htf;
@@ -200,14 +204,38 @@ export function eqValidation(plan: TradePlan): { ok: boolean; detail: string; la
   const f = (v: number) => formatPrice(plan.pair, v);
   const src = h.eqSource ?? "1H";
   const side = h.zone === "discount" ? "below" : h.zone === "premium" ? "above" : "at";
-  let detail =
-    src + " dealing range " + f(h.eqLow) + "–" + f(h.eqHigh) + ", 50% EQ " + f(h.eq) + ". Price " + f(h.dealingPrice) + " is " + side +
-    " EQ, so it is in " + h.zone + " — " + (buy ? "buys" : "sells") + " are only taken from " + (buy ? "discount" : "premium") + ": " + (ok ? "valid" : "NOT valid") + ".";
-  if (h.eqTouchTime) detail += " Price last traded through the 50% EQ at " + londonStamp(h.eqTouchTime) + " London (rebalance).";
+  const detail =
+    src + " dealing range " + f(h.eqLow) + "–" + f(h.eqHigh) + ", range 50% EQ " + f(h.eq) + ". Price " + f(h.dealingPrice) + " is " + side +
+    " it, so it is in " + h.zone + " — " + (buy ? "buys" : "sells") + " are only taken from " + (buy ? "discount" : "premium") + ": " + (ok ? "valid" : "NOT valid") + ".";
+  return { ok, detail, label: src + " " + h.zone + " (range EQ " + f(h.eq) + ")" };
+}
+
+/**
+ * Current-leg 50% EQ pullback: the 1m execution leg runs from the sweep extreme to the displacement
+ * extreme; the setup is validated when a candle after the CISD pulled back into its 50% EQ.
+ */
+export function legEqValidation(plan: TradePlan, legOverride?: CurrentLeg | null): { ok: boolean; detail: string; label: string } | null {
+  const leg = legOverride ?? plan.trigger?.leg;
+  if (!leg) return null;
+  const f = (v: number) => formatPrice(plan.pair, v);
+  const buy = plan.direction === "buy";
+  const legTxt = "Current 1m leg " + f(leg.low) + " → " + f(leg.high) + " (sweep " + (buy ? "low" : "high") + " → displacement " + (buy ? "high" : "low") + "), 50% EQ " + f(leg.eq);
+  const half = buy ? "discount" : "premium";
+  const entryRel = plan.entryHigh < leg.eq ? "below" : plan.entryLow > leg.eq ? "above" : "straddling";
+  const entryTxt = "The entry FVG " + f(plan.entryLow) + "–" + f(plan.entryHigh) + " sits " + entryRel + " the leg's 50% EQ.";
+  if (leg.pullbackTime !== null && leg.pullbackPrice !== null) {
+    return {
+      ok: true,
+      detail:
+        legTxt + ". Pullback validated: the " + londonStamp(leg.pullbackTime) + " London candle retraced to " + f(leg.pullbackPrice) +
+        ", through the 50% EQ into the " + half + " half of the leg. " + entryTxt,
+      label: "Current-leg 50% EQ " + f(leg.eq) + " · pullback ✓",
+    };
+  }
   return {
-    ok,
-    detail,
-    label: "50% EQ " + f(h.eq) + " · " + h.zone,
+    ok: false,
+    detail: legTxt + ". No candle has pulled back to the 50% EQ yet, so no pullback marker is drawn. " + entryTxt,
+    label: "Current-leg 50% EQ " + f(leg.eq) + " · awaiting pullback",
   };
 }
 
@@ -255,9 +283,11 @@ export function buildReasons(plan: TradePlan): SnapshotReason[] {
       );
     }
     if (h.m15Note) parts.push(h.m15Note + ".");
+    const htfEq = eqValidation(plan);
+    if (htfEq) parts.push("HTF dealing range (not the current-leg EQ): " + htfEq.detail);
     reasons.push({ title: "HTF context & draw on liquidity", detail: parts.join(" ") });
-    const eqReason = eqValidation(plan);
-    if (eqReason) reasons.push({ title: "50% EQ validation", detail: eqReason.detail });
+    const legReason = legEqValidation(plan);
+    if (legReason) reasons.push({ title: "Current-leg 50% EQ (pullback)", detail: legReason.detail });
     reasons.push({
       title: "1m liquidity sweep",
       detail:
@@ -278,7 +308,7 @@ export function buildReasons(plan: TradePlan): SnapshotReason[] {
     reasons.push({
       title: "Entry zone (1m FVG)",
       detail:
-        `${t.fvg.inverted ? "Inverted FVG" : "Fair value gap"} ${f(t.fvg.bottom)}–${f(t.fvg.top)} formed by the 3 candles ${londonClock(t.fvg.startTime)}, ${londonClock(t.fvg.middleTime)} (displacement), ${londonClock(t.fvg.endTime)}${t.fvg.inverted && t.fvg.invertedTime ? `; flipped by a body close at ${londonClock(t.fvg.invertedTime)}` : ""}.`,
+        `${t.fvg.inverted ? "Inverted FVG" : "Fair value gap"} ${f(t.fvg.bottom)}–${f(t.fvg.top)} formed after the sweep by the 3 candles ${londonClock(t.fvg.startTime)}, ${londonClock(t.fvg.middleTime)} (displacement), ${londonClock(t.fvg.endTime)}${t.fvg.inverted && t.fvg.invertedTime ? `; flipped by a body close at ${londonClock(t.fvg.invertedTime)}` : ""}.`,
     });
   } else {
     reasons.push({
@@ -293,7 +323,7 @@ export function buildReasons(plan: TradePlan): SnapshotReason[] {
   reasons.push({
     title: "Protected stop loss",
     detail: t
-      ? `${f(plan.stop)} — just beyond the protected swing ${f(t.protectedSwing)}; the model is invalid if price trades through it.`
+      ? `${f(plan.stop)} — just beyond the sweep wick extreme (sweep wick ${f(t.sweep.price)}, protected swing ${f(t.protectedSwing)}) and outside the entry zone; the model is invalid if price trades through it.`
       : `${f(plan.stop)} — beyond the protected swing.`,
   });
   reasons.push({
@@ -327,14 +357,24 @@ function placeMarkers(markers: SnapshotMarker[], indexOf: (t: number) => number 
  * trigger candle, level, zone and reason. Returns null when the plan has no trigger details.
  */
 export function buildAlertSnapshot(
-  plan: TradePlan,
+  planIn: TradePlan,
   rawCandles: Candle[],
   nowSec: number,
 ): AlertSnapshot | null {
-  const t = plan.trigger;
-  if (!t) return null;
+  if (!planIn.trigger) return null;
   const all = sanitizeCandles(rawCandles).filter((c) => c.time <= nowSec + 60);
   if (all.length < 5) return null;
+  // Older triggers have no stored leg: derive the current 1m leg from the candles.
+  let plan = planIn;
+  if (planIn.trigger.leg === undefined) {
+    const si = all.findIndex((c) => c.time === planIn.trigger!.sweep.time);
+    const ci = all.findIndex((c) => c.time === planIn.trigger!.cisd.time);
+    plan = {
+      ...planIn,
+      trigger: { ...planIn.trigger, leg: si >= 0 && ci >= 0 ? computeCurrentLeg(all, planIn.direction, si, ci) : null },
+    };
+  }
+  const t = plan.trigger!;
   const pair: Pair = plan.pair;
   const f = (v: number) => formatPrice(pair, v);
   const timeIndex = new Map<number, number>();
@@ -421,31 +461,19 @@ export function buildAlertSnapshot(
       position: buy ? "above" : "below",
     });
   }
-  const ev = eqValidation(plan);
-  if (ev && t.htf.eq !== null && t.htf.eqHigh !== null && t.htf.eqLow !== null) {
-    const eqP = t.htf.eq;
-    const range = t.htf.eqSource + " dealing range " + f(t.htf.eqLow) + "–" + f(t.htf.eqHigh) + ", 50% EQ " + f(eqP);
-    const zoneWord = buy ? "discount" : "premium";
-    const sweepBeyond = buy ? t.sweep.price < eqP : t.sweep.price > eqP;
-    let eqTime: number | null = null;
-    let eqDetail = "";
-    if (t.htf.eqTouchTime !== null && inWindow(t.htf.eqTouchTime)) {
-      eqTime = t.htf.eqTouchTime;
-      eqDetail = "Last candle to trade through the 50% EQ (" + f(eqP) + ") — the rebalance. " + range + ". Price is now in " + t.htf.zone + " (" + zoneWord + " needed for a " + (buy ? "BUY" : "SELL") + ").";
-    } else if (sweepBeyond) {
-      eqTime = t.sweep.time;
-      eqDetail = "The sweep printed " + f(t.sweep.price) + ", " + (buy ? "below" : "above") + " the 50% EQ " + f(eqP) + " — the raid happened in " + zoneWord + ". " + range + ".";
-    }
-    if (eqTime !== null) {
-      add({
-        role: "eq",
-        label: "50% EQ validation (" + zoneWord + ")",
-        detail: eqDetail,
-        time: eqTime,
-        price: eqP,
-        position: buy ? "above" : "below",
-      });
-    }
+  const leg = t.leg ?? null;
+  const legEv = legEqValidation(plan);
+  if (leg && legEv && leg.pullbackTime !== null && leg.pullbackPrice !== null && leg.pullbackTime !== t.sweep.time) {
+    add({
+      role: "eq",
+      label: "Current-leg 50% EQ pullback (" + (buy ? "discount" : "premium") + ")",
+      detail:
+        "Pullback candle retraced to " + f(leg.pullbackPrice) + ", through the current leg's 50% EQ " + f(leg.eq) + " (leg " + f(leg.low) + " → " + f(leg.high) + ", sweep " + (buy ? "low" : "high") +
+        " → displacement " + (buy ? "high" : "low") + ") into the " + (buy ? "discount" : "premium") + " half — where the entry FVG is tapped.",
+      time: leg.pullbackTime,
+      price: leg.pullbackPrice,
+      position: buy ? "below" : "above",
+    });
   }
   add({
     role: "entry",
@@ -463,7 +491,7 @@ export function buildAlertSnapshot(
     { key: "sl", label: "Protected SL", price: plan.stop },
     { key: "partial", label: "Partial TP", price: plan.partial },
     { key: "runner", label: "DOL runner TP", price: plan.dol },
-    ...(t.htf.eq !== null ? [{ key: "eq" as const, label: "50% EQ", price: t.htf.eq }] : []),
+    ...(leg ? [{ key: "eq" as const, label: "Current-leg 50% EQ", price: leg.eq, scope: "leg" as const }] : []),
     { key: "swept", label: t.cisd.mode === "standard" ? (buy ? "Swept low" : "Swept high") : buy ? "SMT sweep low" : "SMT sweep high", price: t.sweep.level },
     { key: "cisd", label: "CISD level", price: t.cisd.level },
   ];
@@ -492,12 +520,15 @@ export function buildAlertSnapshot(
   const h = t.htf;
   const htfContext: string[] = [];
   htfContext.push(`1H bias ${buy ? "BUY" : "SELL"} · DOL ${f(plan.dol)}`);
-  if (h.zone && h.eq !== null) htfContext.push(`Price in 1H ${h.zone} (EQ ${f(h.eq)})`);
+  if (h.zone && h.eq !== null) htfContext.push(`Price in ${h.eqSource ?? "1H"} ${h.zone} (dealing-range EQ ${f(h.eq)})`);
+  if (leg) htfContext.push(`Current 1m leg ${f(leg.low)} → ${f(leg.high)} · 50% EQ ${f(leg.eq)}`);
   if (h.m15Note) htfContext.push(h.m15Note);
 
   const validations: SnapshotValidation[] = [];
-  const evl = eqValidation(plan);
+  const evl = legEqValidation(plan);
   if (evl) validations.push({ key: "eq", ok: evl.ok, label: evl.label, detail: evl.detail });
+  const htfEv = eqValidation(plan);
+  if (htfEv) validations.push({ key: "htf_eq", ok: htfEv.ok, label: htfEv.label, detail: htfEv.detail });
   const smtText = smtDetail(plan);
   if (smtText && t.smt) {
     validations.push({

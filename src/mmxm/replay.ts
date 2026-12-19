@@ -147,7 +147,7 @@ function stampBuyModel(path: Path, unit: number): void {
   path.run(30, unit * 0.07, wick);
   path.run(30, -unit * 0.06, wick);
   const seriesHigh = path.price + unit * 3;
-  path.sweepLow(unit * 10, wick);
+  path.sweepLow(unit * 6, wick);
   path.run(8, -unit * 0.04, wick);
   while (path.price < seriesHigh + unit * 4) path.push(path.price + unit * 0.18, wick);
   path.bullishFvg(unit * 1.8, wick);
@@ -176,7 +176,7 @@ function stampSellModel(path: Path, unit: number): void {
   path.run(30, -unit * 0.07, wick);
   path.run(30, unit * 0.06, wick);
   const seriesLow = path.price - unit * 3;
-  path.sweepHigh(unit * 10, wick);
+  path.sweepHigh(unit * 6, wick);
   path.run(8, unit * 0.04, wick);
   while (path.price > seriesLow - unit * 4) path.push(path.price - unit * 0.18, wick);
   path.bearishFvg(unit * 1.8, wick);

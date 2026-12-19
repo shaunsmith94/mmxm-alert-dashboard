@@ -112,6 +112,24 @@ export interface TimeframeState {
   lastTime: number;
 }
 
+/** The current execution price leg and its 50% equilibrium pullback (all times unix seconds). */
+export interface CurrentLeg {
+  /** Sweep wick low (BUY) / wick high (SELL) — the start of the leg. */
+  start: number;
+  /** Displacement extreme reached before the pullback (BUY: highest high, SELL: lowest low). */
+  end: number;
+  low: number;
+  high: number;
+  eq: number;
+  sweepTime: number;
+  /** Candle that printed the displacement extreme before the pullback. */
+  peakTime: number;
+  /** First candle after the CISD that retraced into the 50% EQ (null: pullback has not happened yet). */
+  pullbackTime: number | null;
+  /** Pullback candle extreme (BUY: its low, SELL: its high). */
+  pullbackPrice: number | null;
+}
+
 /** Exact trigger candles/levels the engine used to build a trade plan (all times are unix seconds). */
 export interface TradeTrigger {
   timeframe: Timeframe;
@@ -155,6 +173,11 @@ export interface TradeTrigger {
     inverted: boolean;
     invertedTime: number | null;
   };
+  /**
+   * Current 1m execution price leg: sweep wick extreme -> displacement extreme. Its 50% EQ is the
+   * level the pullback is validated against (distinct from the 1H dealing-range EQ in htf).
+   */
+  leg?: CurrentLeg | null;
   htf: {
     bias: Direction;
     h1SweepTime: number | null;
@@ -216,6 +239,8 @@ export interface SnapshotLevel {
   key: SnapshotLevelKey;
   label: string;
   price: number;
+  /** "leg": the current-leg 50% EQ (always on the 1m chart). Absent/"htf": 1H dealing-range EQ (older alerts). */
+  scope?: "leg" | "htf";
 }
 
 export interface SnapshotZone {
@@ -233,7 +258,7 @@ export interface SnapshotReason {
 }
 
 export interface SnapshotValidation {
-  key: "eq" | "smt";
+  key: "eq" | "htf_eq" | "smt";
   ok: boolean;
   label: string;
   detail: string;

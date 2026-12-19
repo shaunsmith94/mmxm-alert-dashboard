@@ -1,6 +1,9 @@
 import { describe, expect, it } from "vitest";
 import { scanMarket, type PairCandles } from "../src/mmxm/engine";
+import { aggregate, TF_MINUTES } from "../src/mmxm/candles";
 import { buildReplayBooks } from "../src/mmxm/replay";
+import { TIMEFRAMES } from "../src/mmxm/types";
+import { expectValidPlan } from "./invariants";
 import { buildAlertSnapshot, buildReasons, SNAPSHOT_MAX_BARS } from "../src/mmxm/snapshot";
 import type { Pair, TradePlan } from "../src/mmxm/types";
 
@@ -124,43 +127,96 @@ describe("alert snapshot on a real replay setup", () => {
     });
   }
 
-  it("adds a 50% EQ line, validation badge and numbered EQ marker for every replay setup", () => {
+  it("every replay plan obeys the strict price, stop, entry-FVG and current-leg rules", () => {
+    expect(setups.length).toBeGreaterThan(0);
+    for (const { plan } of setups) expectValidPlan(plan);
+    for (const p of pairs) if (p.rejected) expectValidPlan(p.rejected);
+  });
+
+  it("annotates the CURRENT-LEG 50% EQ (sweep extreme -> displacement extreme), never on the sweep candle", () => {
     for (const { plan } of setups) {
       const candles1m = books.find((b) => b.pair === plan.pair)!.candles["1m"];
       const snap = buildAlertSnapshot(plan, candles1m, now)!;
-      const h = plan.trigger!.htf;
-      expect(h.eq).not.toBeNull();
-      const line = snap.levels.find((l) => l.key === "eq")!;
-      expect(line.price).toBe(h.eq);
+      const t = plan.trigger!;
+      const leg = t.leg!;
       const buy = plan.direction === "buy";
+      const line = snap.levels.find((l) => l.key === "eq")!;
+      expect(line.scope).toBe("leg");
+      expect(line.price).toBe(leg.eq);
+      expect(line.label).toContain("Current-leg 50% EQ");
+      // The leg runs from the sweep wick extreme to the highest/lowest price printed after it.
+      const sweepIdx = candles1m.findIndex((c) => c.time === t.sweep.time);
+      expect(buy ? leg.low : leg.high).toBeCloseTo(t.sweep.price, 10);
+      const legCandles = candles1m.slice(sweepIdx).filter((c) => leg.pullbackTime === null || c.time < leg.pullbackTime);
+      const extreme = buy ? Math.max(...legCandles.map((c) => c.high)) : Math.min(...legCandles.map((c) => c.low));
+      expect(buy ? leg.high : leg.low).toBeCloseTo(extreme, 10);
+      expect(leg.eq).toBeGreaterThan(leg.low);
+      expect(leg.eq).toBeLessThan(leg.high);
+
+      // 1H dealing range is a separate HTF check — never mixed into the leg EQ.
+      const h = t.htf;
       expect(h.zone).toBe(buy ? "discount" : "premium");
-      // The zone the setup was validated in is on the correct side of EQ.
-      if (buy) expect(h.dealingPrice).toBeLessThanOrEqual(h.eq!);
-      else expect(h.dealingPrice).toBeGreaterThanOrEqual(h.eq!);
-      expect(h.eq).toBeGreaterThan(h.eqLow!);
-      expect(h.eq).toBeLessThan(h.eqHigh!);
-      expect(h.eq).toBeCloseTo((h.eqLow! + h.eqHigh!) / 2, 8);
+      const htfBadge = snap.validations!.find((x) => x.key === "htf_eq")!;
+      expect(htfBadge.ok).toBe(true);
+      expect(htfBadge.label).toContain(buy ? "discount" : "premium");
+      const htfReason = snap.reasons.find((r) => r.title.startsWith("HTF context"))!;
+      expect(htfReason.detail).toContain("HTF dealing range");
+      const legBadge = snap.validations!.find((x) => x.key === "eq")!;
+      expect(legBadge.label).toContain("Current-leg 50% EQ");
+      const legReason = snap.reasons.find((r) => r.title === "Current-leg 50% EQ (pullback)")!;
+      expect(legReason.detail).toContain("→");
 
-      const v = snap.validations!.find((x) => x.key === "eq")!;
-      expect(v.ok).toBe(true);
-      expect(v.label).toContain(buy ? "discount" : "premium");
-
-      const eqMarker = snap.markers.find((m) => m.role === "eq")!;
-      expect(eqMarker).toBeDefined();
-      expect(eqMarker.onChart).toBe(true);
-      expect(eqMarker.price).toBe(h.eq);
-      expect(eqMarker.detail).toContain("50% EQ");
-      const c = snap.candles.find((x) => x.time === eqMarker.time)!;
-      expect(c).toBeDefined();
-      // Marker sits on a candle that traded through EQ, or on a sweep that printed in the validating zone.
-      const touches = c.low <= h.eq! && c.high >= h.eq!;
-      const sweepInZone = eqMarker.time === plan.trigger!.sweep.time && (buy ? plan.trigger!.sweep.price < h.eq! : plan.trigger!.sweep.price > h.eq!);
-      expect(touches || sweepInZone).toBe(true);
-
-      const reason = snap.reasons.find((r) => r.title === "50% EQ validation")!;
-      expect(reason.detail).toContain(buy ? "discount" : "premium");
-      expect(reason.detail).toContain("valid");
+      const eqMarker = snap.markers.find((m) => m.role === "eq");
+      if (leg.pullbackTime === null) {
+        expect(eqMarker).toBeUndefined();
+        expect(legBadge.ok).toBe(false);
+        expect(legReason.detail).toContain("No candle has pulled back");
+      } else {
+        expect(eqMarker).toBeDefined();
+        expect(eqMarker!.time).toBe(leg.pullbackTime);
+      }
+      // A 50% EQ marker never sits on the sweep candle.
+      expect(snap.markers.filter((m) => m.role === "eq").every((m) => m.time !== t.sweep.time)).toBe(true);
     }
+  });
+
+  it("puts the EQ marker on the pullback candle that retraces into the current leg's 50% EQ", () => {
+    const eu = books.find((b) => b.pair === "EUR/USD")!;
+    const base = pairs.find((p) => p.pair === "EUR/USD")!.setup!;
+    const leg0 = base.trigger!.leg!;
+    expect(leg0.pullbackTime).toBeNull();
+    const m1 = eu.candles["1m"];
+    const lastC = m1[m1.length - 1];
+    // Wick down through the leg's 50% EQ, then close back inside the entry FVG (wicks never mitigate an FVG).
+    const pull = {
+      time: lastC.time + 60,
+      open: lastC.close,
+      high: lastC.close + 0.00002,
+      low: leg0.eq - 0.00001,
+      close: (base.entryLow + base.entryHigh) / 2,
+      volume: 120,
+    };
+    const m1b = [...m1, pull];
+    const byTf = {} as typeof eu.candles;
+    for (const tf of TIMEFRAMES) byTf[tf] = aggregate(m1b, TF_MINUTES[tf]);
+    const nowB = now + 60;
+    const other = books.filter((b) => b.pair !== "EUR/USD");
+    const res = scanMarket([{ ...eu, candles: byTf }, ...other], nowB).pairs.find((p) => p.pair === "EUR/USD")!;
+    const plan = res.setup ?? res.rejected;
+    expect(plan).toBeTruthy();
+    expectValidPlan(plan!);
+    const leg = plan!.trigger!.leg!;
+    expect(leg.eq).toBeCloseTo(leg0.eq, 10);
+    expect(leg.pullbackTime).toBe(pull.time);
+    expect(leg.pullbackTime).not.toBe(plan!.trigger!.sweep.time);
+    const snap = buildAlertSnapshot(plan!, m1b, nowB)!;
+    const marker = snap.markers.find((m) => m.role === "eq")!;
+    expect(marker.time).toBe(pull.time);
+    expect(marker.label).toContain("Current-leg 50% EQ pullback");
+    expect(marker.price).toBe(pull.low);
+    expect(marker.onChart).toBe(true);
+    expect(snap.candles.find((c) => c.time === marker.time)!.low).toBeLessThanOrEqual(leg.eq);
+    expect(snap.validations!.find((v) => v.key === "eq")!.ok).toBe(true);
   });
 
   it("adds an SMT divergence marker only when SMT is evident for the setup", () => {
@@ -218,6 +274,7 @@ describe("alert snapshot on a real replay setup", () => {
       trigger: {
         ...base.trigger!,
         smt: null,
+        leg: null,
         htf: { ...base.trigger!.htf, eq: null, eqHigh: null, eqLow: null, zone: null, eqSource: null, eqTouchTime: null },
       },
     };

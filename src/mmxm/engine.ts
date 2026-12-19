@@ -46,22 +46,36 @@ function gradeSetup(opts: {
   return "A";
 }
 
+/** Minimum protected-stop distance (price units) so a sliver stop can never inflate the RR. */
+export const MIN_STOP: Record<Pair, number> = {
+  "EUR/USD": 0.0004,
+  "GBP/USD": 0.0004,
+  "XAU/USD": 1.5,
+  "BTC/USD": 50,
+};
+
+/**
+ * Entry FVG: only a gap formed by the sweep/CISD displacement leg — its first candle is the sweep
+ * candle or later (`sweepIndex`). Older gaps from before the sweep are never used.
+ */
 function pickEntryGap(
   state: TimeframeState,
   direction: Direction,
+  sweepIndex: number,
 ): FairValueGap | null {
   const wanted = direction === "buy" ? "bullish" : "bearish";
   const price = state.lastPrice;
-  const matches = state.fvgs.filter((g) => g.direction === wanted);
+  const matches = state.fvgs.filter((g) => g.direction === wanted && g.startIndex >= sweepIndex);
   if (!matches.length) return null;
   const containing = matches.filter((g) => priceInGap(price, g));
   const pool = containing.length ? containing : matches;
+  // Newest valid (unmitigated) gap from the displacement leg first; then iFVG; then nearest to price.
   pool.sort((a, b) => {
+    if (a.endIndex !== b.endIndex) return b.endIndex - a.endIndex;
+    if (a.inverted !== b.inverted) return a.inverted ? -1 : 1;
     const da = Math.abs((a.top + a.bottom) / 2 - price);
     const db = Math.abs((b.top + b.bottom) / 2 - price);
-    if (Math.abs(da - db) > 1e-12) return da - db;
-    if (a.inverted !== b.inverted) return a.inverted ? -1 : 1;
-    return b.endIndex - a.endIndex;
+    return da - db;
   });
   return pool[0];
 }
@@ -69,7 +83,7 @@ function pickEntryGap(
 function nearestInternalTarget(
   state: TimeframeState,
   direction: Direction,
-  entry: number,
+  entryEdge: number,
   afterTime = 0,
 ): number | null {
   const swings = state.swings.filter(
@@ -77,12 +91,12 @@ function nearestInternalTarget(
   );
   if (direction === "buy") {
     const highs = swings
-      .filter((s) => s.kind === "high" && s.price > entry)
+      .filter((s) => s.kind === "high" && s.price > entryEdge)
       .sort((a, b) => a.price - b.price);
     return highs[0]?.price ?? null;
   }
   const lows = swings
-    .filter((s) => s.kind === "low" && s.price < entry)
+    .filter((s) => s.kind === "low" && s.price < entryEdge)
     .sort((a, b) => b.price - a.price);
   return lows[0]?.price ?? null;
 }
@@ -160,7 +174,8 @@ function buildPlan(args: {
   m15Note: string | null;
   smt: SmtEvent | null;
 }): TradePlan | null {
-  const gap = pickEntryGap(args.m1, args.direction);
+  const sweepIndex = args.cisd.sweepIndex;
+  const gap = pickEntryGap(args.m1, args.direction, sweepIndex);
   if (!gap) return null;
   const eq = args.h1.equilibrium ?? args.m15.equilibrium;
   const dealingPrice = args.h1.lastPrice || args.m15.lastPrice || args.m1.lastPrice;
@@ -169,30 +184,46 @@ function buildPlan(args: {
     if (args.direction === "sell" && !inPremium(dealingPrice, eq)) return null;
   }
 
+  const buy = args.direction === "buy";
   const entryLow = gap.bottom;
   const entryHigh = gap.top;
   const entry = (gap.bottom + gap.top) / 2;
-  const cisd = args.m1.cisd;
+  const cisd = args.cisd;
   const protectedSwing =
-    cisd?.protectedSwing ??
-    (args.direction === "buy"
+    cisd.protectedSwing ??
+    (buy
       ? lastSwing(args.m1.swings, "low")?.price ?? args.m1.lastPrice
       : lastSwing(args.m1.swings, "high")?.price ?? args.m1.lastPrice);
 
+  // Protected SL: beyond the real wick extreme of the sweep/manipulation leg (sweep candle ->
+  // CISD candle) and the protected swing, never inside the entry zone.
+  const leg1m = args.m1Candles.slice(sweepIndex, cisd.confirmIndex + 1);
+  if (!leg1m.length) return null;
+  const sweepExtreme = buy
+    ? Math.min(protectedSwing, ...leg1m.map((c) => c.low))
+    : Math.max(protectedSwing, ...leg1m.map((c) => c.high));
   const buffer = Math.abs(entry) * (args.pair === "BTC/USD" ? 0.0004 : args.pair === "XAU/USD" ? 0.0003 : 0.00008);
-  const stop = args.direction === "buy" ? protectedSwing - buffer : protectedSwing + buffer;
-  if (args.direction === "buy" && stop >= entry) return null;
-  if (args.direction === "sell" && stop <= entry) return null;
+  const stop = buy ? sweepExtreme - buffer : sweepExtreme + buffer;
+  if (buy && !(stop < entryLow)) return null;
+  if (!buy && !(stop > entryHigh)) return null;
+  if (Math.abs(entry - stop) < MIN_STOP[args.pair]) return null;
 
   const rangeStart =
     args.h1.swings.find((s) => s.index === args.h1.equilibrium?.legStart)?.time ?? 0;
+  // TP1 strictly beyond the entry zone; the runner at or beyond TP1 — never behind it.
+  const entryEdge = buy ? entryHigh : entryLow;
   const internal =
-    nearestInternalTarget(args.m15, args.direction, entry, rangeStart) ??
-    nearestInternalTarget(args.m1, args.direction, entry, rangeStart);
-  const dol = originDol(args.h1, args.direction) ?? originDol(args.m15, args.direction);
-  if (internal === null || dol === null) return null;
-
+    nearestInternalTarget(args.m15, args.direction, entryEdge, rangeStart) ??
+    nearestInternalTarget(args.m1, args.direction, entryEdge, rangeStart);
+  if (internal === null) return null;
   const partial = internal;
+  const dol = originDol(args.h1, args.direction, partial) ?? originDol(args.m15, args.direction, partial) ?? partial;
+  if (buy) {
+    if (!(stop < entryLow && entryLow <= entryHigh && entryHigh < partial && partial <= dol)) return null;
+  } else if (!(dol <= partial && partial < entryLow && entryLow <= entryHigh && entryHigh < stop)) {
+    return null;
+  }
+
   const rr = rrRatio(args.direction, entry, stop, partial);
   const rrOk = rr >= 2;
   const rejectedReason = rrOk
@@ -418,5 +449,10 @@ export function formatPlan(plan: TradePlan): string {
     `Partial TP: ${formatPrice(plan.pair, plan.partial)}`,
     `DOL Runner: ${formatPrice(plan.pair, plan.dol)}`,
     `RR: 1:${plan.rr.toFixed(2)}`,
+    ...(plan.trigger?.leg
+      ? [
+          `Current-leg 50% EQ: ${formatPrice(plan.pair, plan.trigger.leg.eq)} (leg ${formatPrice(plan.pair, plan.trigger.leg.low)} → ${formatPrice(plan.pair, plan.trigger.leg.high)}${plan.trigger.leg.pullbackTime !== null ? ", pullback validated" : ", awaiting pullback"})`,
+        ]
+      : []),
   ].join("\n");
 }

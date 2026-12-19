@@ -5,6 +5,7 @@ import { buildReplayBooks } from "../src/mmxm/replay";
 import { TF_MINUTES } from "../src/mmxm/candles";
 import type { Grade } from "../src/mmxm/types";
 import { TIMEFRAMES } from "../src/mmxm/types";
+import { expectValidPlan } from "./invariants";
 
 const now = Date.UTC(2026, 11, 18, 22, 0, 0) / 1000;
 const replay = buildReplayBooks(now);
@@ -26,6 +27,8 @@ describe("historical backscan", () => {
     const { plan, snapshot, atSec } = r.found!;
     expect(plan.pair).toBe("EUR/USD");
     expect(plan.rrOk).toBe(true);
+    expectValidPlan(plan);
+    expect(plan.rr).toBeGreaterThanOrEqual(2);
     expect(GRADES).toContain(plan.grade);
     expect(plan.triggerTime).toBeLessThanOrEqual(atSec);
     expect(r.latestSec).toBe(books[0].candles["1m"].at(-1)!.time);

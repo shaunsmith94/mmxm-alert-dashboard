@@ -229,3 +229,77 @@ describe("Chart candle validity", () => {
     expect(out[1].high).toBe(2);
   });
 });
+
+describe("Current-leg 50% EQ pullback", () => {
+  const mk = (i: number, o: number, h: number, l: number, c: number) => ({ time: 1_000_000 + i * 60, open: o, high: h, low: l, close: c, volume: 1 });
+
+  it("BUY: leg = sweep wick low -> displacement high; pullback is the first candle after the CISD that trades back to 50% EQ", async () => {
+    const { computeCurrentLeg } = await import("../src/mmxm/equilibrium");
+    const candles = [
+      mk(0, 10, 10.5, 9.8, 10.2),
+      mk(1, 10.2, 10.3, 8.0, 9.9), // sweep: wick low 8.0
+      mk(2, 9.9, 10.6, 9.8, 10.5), // CISD
+      mk(3, 10.5, 12.0, 10.4, 11.9), // displacement peak 12.0
+      mk(4, 11.9, 12.0, 11.2, 11.5), // shallow pullback — above EQ (10.0)
+      mk(5, 11.5, 11.6, 9.9, 10.4), // pullback tags EQ 10.0
+      mk(6, 10.4, 13.0, 10.3, 12.9), // later new high must not move the leg
+    ];
+    const leg = computeCurrentLeg(candles, "buy", 1, 2)!;
+    expect(leg.low).toBe(8.0);
+    expect(leg.high).toBe(12.0);
+    expect(leg.eq).toBe(10.0);
+    expect(leg.sweepTime).toBe(candles[1].time);
+    expect(leg.peakTime).toBe(candles[3].time);
+    expect(leg.pullbackTime).toBe(candles[5].time);
+    expect(leg.pullbackTime).not.toBe(leg.sweepTime);
+    expect(leg.pullbackPrice).toBe(9.9);
+  });
+
+  it("SELL: leg = sweep wick high -> displacement low; marker candle retraces up into premium", async () => {
+    const { computeCurrentLeg } = await import("../src/mmxm/equilibrium");
+    const candles = [
+      mk(0, 10, 10.2, 9.5, 9.8),
+      mk(1, 9.8, 12.0, 9.7, 10.1), // sweep: wick high 12.0
+      mk(2, 10.1, 10.2, 9.4, 9.5), // CISD
+      mk(3, 9.5, 9.6, 8.0, 8.1), // displacement trough 8.0
+      mk(4, 8.1, 9.0, 8.0, 8.5), // pullback not yet at EQ (10.0)
+      mk(5, 8.5, 10.1, 8.4, 9.0), // tags EQ
+    ];
+    const leg = computeCurrentLeg(candles, "sell", 1, 2)!;
+    expect(leg.high).toBe(12.0);
+    expect(leg.low).toBe(8.0);
+    expect(leg.eq).toBe(10.0);
+    expect(leg.pullbackTime).toBe(candles[5].time);
+    expect(leg.pullbackPrice).toBe(10.1);
+  });
+
+  it("no pullback yet: the line exists but there is no pullback candle", async () => {
+    const { computeCurrentLeg } = await import("../src/mmxm/equilibrium");
+    const candles = [
+      mk(0, 10, 10.5, 9.8, 10.2),
+      mk(1, 10.2, 10.3, 8.0, 9.9),
+      mk(2, 9.9, 10.6, 9.8, 10.5),
+      mk(3, 10.5, 12.0, 10.4, 11.9),
+      mk(4, 11.9, 12.0, 11.2, 11.5),
+    ];
+    const leg = computeCurrentLeg(candles, "buy", 1, 2)!;
+    expect(leg.eq).toBe(10.0);
+    expect(leg.pullbackTime).toBeNull();
+    expect(leg.pullbackPrice).toBeNull();
+  });
+});
+
+describe("DOL runner ordering", () => {
+  it("originDol never returns a runner behind TP1", async () => {
+    const { originDol } = await import("../src/mmxm/analyze");
+    const sw = (kind: "high" | "low", price: number, index: number, range: "ERL" | "IRL") => ({ kind, price, index, time: index, range });
+    const state = {
+      swings: [sw("high", 1.0723, 5, "ERL"), sw("high", 1.0800, 9, "ERL"), sw("low", 1.07, 7, "ERL")],
+      equilibrium: null,
+    } as never;
+    expect(originDol(state, "buy", 1.0738)).toBe(1.08);
+    expect(originDol(state, "buy", 1.09)).toBeNull();
+    expect(originDol(state, "sell", 1.0705)).toBe(1.07);
+    expect(originDol(state, "sell", 1.06)).toBeNull();
+  });
+});

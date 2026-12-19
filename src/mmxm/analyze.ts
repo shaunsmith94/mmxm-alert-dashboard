@@ -81,11 +81,26 @@ export function htfDrawFrom1h(state: TimeframeState): Direction | null {
   return null;
 }
 
-export function originDol(state: TimeframeState, direction: Direction): number | null {
-  if (direction === "buy") {
-    const high = lastSwing(state.swings, "high", "ERL") ?? lastSwing(state.swings, "high");
-    return high?.price ?? state.equilibrium?.high ?? null;
+/**
+ * External draw on liquidity. With a profit-side `floor` (the TP1 price) only swings at or beyond
+ * it qualify — BUY: swing high >= floor, SELL: swing low <= floor — so the runner can never sit
+ * behind TP1. Returns null when no swing qualifies.
+ */
+export function originDol(
+  state: TimeframeState,
+  direction: Direction,
+  floor: number | null = null,
+): number | null {
+  const kind = direction === "buy" ? "high" : "low";
+  const ok = (price: number) =>
+    floor === null ? true : direction === "buy" ? price >= floor : price <= floor;
+  const swings = state.swings.filter((s) => s.kind === kind && ok(s.price));
+  const erl = swings.filter((s) => s.range === "ERL");
+  const pool = erl.length ? erl : swings;
+  if (pool.length) {
+    // Most recent qualifying external swing (same preference as before).
+    return pool.reduce((a, b) => (b.index > a.index ? b : a)).price;
   }
-  const low = lastSwing(state.swings, "low", "ERL") ?? lastSwing(state.swings, "low");
-  return low?.price ?? state.equilibrium?.low ?? null;
+  const eqEdge = direction === "buy" ? state.equilibrium?.high : state.equilibrium?.low;
+  return eqEdge !== undefined && ok(eqEdge) ? eqEdge : null;
 }
