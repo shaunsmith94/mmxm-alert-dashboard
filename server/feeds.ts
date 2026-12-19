@@ -8,6 +8,29 @@ import type { PairCandles } from "../src/mmxm/engine";
 const cache = new Map<string, { at: number; candles: Candle[] }>();
 const CACHE_MS = 15_000;
 
+// Last-known-good LIVE candles per feed key. Never expires, so a brief provider
+// outage reuses real live candles instead of dropping to demo/replay data.
+const lastGoodLive = new Map<string, { at: number; candles: Candle[] }>();
+
+function rememberLive(key: string, candles: Candle[]): Candle[] {
+  lastGoodLive.set(key, { at: Date.now(), candles });
+  return candles;
+}
+
+function staleLive(key: string, label: string, err: unknown): Candle[] | null {
+  const good = lastGoodLive.get(key);
+  if (!good) return null;
+  const ageSec = Math.round((Date.now() - good.at) / 1000);
+  console.warn(
+    `${label} failed; reusing cached live candles for ${key} (last good ${ageSec}s ago)`,
+    err instanceof Error ? err.message : err,
+  );
+  return good.candles;
+}
+
+const sleep = (ms: number) => new Promise<void>((resolve) => setTimeout(resolve, ms));
+const RETRY_DELAY_MS = 750;
+
 function cached(key: string): Candle[] | null {
   const hit = cache.get(key);
   if (hit && Date.now() - hit.at < CACHE_MS) return hit.candles;
@@ -16,6 +39,8 @@ function cached(key: string): Candle[] | null {
 
 function put(key: string, candles: Candle[]): Candle[] {
   cache.set(key, { at: Date.now(), candles });
+  // Successful live provider responses are also kept as last-known-good.
+  if (candles.length) rememberLive(key, candles);
   return candles;
 }
 
@@ -73,11 +98,31 @@ async function fetchCoinbase(tf: Timeframe): Promise<Candle[]> {
   return put(key, candles);
 }
 
-async function fetchBtcTf(tf: Timeframe): Promise<Candle[]> {
+async function fetchBtcProviders(tf: Timeframe): Promise<Candle[]> {
   try {
     return await fetchKraken(tf);
   } catch {
     return await fetchCoinbase(tf);
+  }
+}
+
+async function fetchBtcTf(tf: Timeframe): Promise<Candle[]> {
+  const key = `btc-${tf}`;
+  try {
+    const candles = await fetchBtcProviders(tf);
+    if (candles.length) rememberLive(key, candles);
+    return candles;
+  } catch (firstErr) {
+    await sleep(RETRY_DELAY_MS);
+    try {
+      const candles = await fetchBtcProviders(tf);
+      if (candles.length) rememberLive(key, candles);
+      return candles;
+    } catch (retryErr) {
+      const stale = staleLive(key, `BTC ${tf} live feeds (Kraken + Coinbase)`, retryErr ?? firstErr);
+      if (stale) return stale;
+      throw retryErr;
+    }
   }
 }
 
@@ -107,6 +152,22 @@ async function fetchOanda(pair: Exclude<Pair, "BTC/USD">, tf: Timeframe): Promis
   const key = `oanda-${pair}-${tf}`;
   const hit = cached(key);
   if (hit) return hit;
+  try {
+    return await fetchOandaLive(pair, tf);
+  } catch (firstErr) {
+    await sleep(RETRY_DELAY_MS);
+    try {
+      return await fetchOandaLive(pair, tf);
+    } catch (retryErr) {
+      const stale = staleLive(key, `OANDA ${pair} ${tf}`, retryErr ?? firstErr);
+      if (stale) return stale;
+      throw retryErr;
+    }
+  }
+}
+
+async function fetchOandaLive(pair: Exclude<Pair, "BTC/USD">, tf: Timeframe): Promise<Candle[]> {
+  const key = `oanda-${pair}-${tf}`;
   const host =
     process.env.OANDA_ENV === "live" ? "api-fxtrade.oanda.com" : "api-fxpractice.oanda.com";
   const count = tf === "1m" ? 2000 : tf === "5m" ? 1500 : 800;

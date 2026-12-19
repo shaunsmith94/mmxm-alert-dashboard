@@ -66,7 +66,11 @@ export async function runScan(): Promise<DashboardState> {
     booksCache = await loadBooks(nowSec);
     const { pairs } = scanMarket(booksCache, nowSec);
     for (const pair of pairs) {
-      if (pair.setup?.rrOk) await recordSetup(pair.setup);
+      // Only alert on valid-RR setups from LIVE data while that market is open.
+      // Demo/replay candles and the FX/Gold weekend close must never trigger Telegram.
+      if (pair.setup?.rrOk && pair.source === "LIVE" && pair.marketOpen === true) {
+        await recordSetup(pair.setup);
+      }
     }
     lastScanAt = nowSec;
     const demo = pairs.some((p) => p.source === "DEMO" && p.pair !== "BTC/USD");
