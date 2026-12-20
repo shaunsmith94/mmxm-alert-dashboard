@@ -37,7 +37,6 @@ button { cursor: pointer; touch-action: manipulation; }
   border: 1px solid var(--line); background: var(--panel-2); color: var(--text);
   border-radius: 10px; padding: 10px 12px; min-height: 44px;
 }
-a.btn { display: inline-flex; align-items: center; justify-content: center; text-decoration: none; font-size: 0.85rem; color: var(--muted); }
 .btn.primary { background: #1d3b2d; border-color: #2f6a4c; }
 .banner {
   background: #2a2414; border: 1px solid #6a5720; color: #f3ddb0;

@@ -2,9 +2,7 @@ import express from "express";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
 import { PAIRS, TIMEFRAMES, type Pair, type Timeframe } from "../src/mmxm/types";
-import fs from "node:fs";
-import { handleMarkupRequest } from "./mt5";
-import { getAlertSnapshot, getChart, getMt5Context, getState, HistoricalTestError, runScan, sendTestAlert, startPolling } from "./scanner";
+import { getAlertSnapshot, getChart, getState, HistoricalTestError, runScan, sendTestAlert, startPolling } from "./scanner";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const app = express();
@@ -49,33 +47,6 @@ app.get("/api/alerts/snapshot", (req, res) => {
     return;
   }
   res.json(snapshot);
-});
-
-// Read-only MT5 Desktop markup feed + the Expert Advisor source (no trading, draws chart objects only).
-app.get("/api/mt5/markup", async (req, res) => {
-  try {
-    if (!getState()) await runScan();
-    const out = handleMarkupRequest(req.query as Record<string, unknown>, getMt5Context());
-    res.status(out.status).set("Cache-Control", "no-store").type(out.contentType).send(out.body);
-  } catch (err) {
-    console.error("mt5 markup failed", err);
-    res.status(500).type("text/plain").send("ERR|Markup unavailable\n");
-  }
-});
-
-const MQ5_FILE = path.resolve(__dirname, "../mt5/MMXM_Dashboard_Markup.mq5");
-app.get("/api/mt5/MMXM_Dashboard_Markup.mq5", (_req, res) => {
-  fs.readFile(MQ5_FILE, "utf8", (err, source) => {
-    if (err) {
-      res.status(404).json({ error: "MQ5 file not found" });
-      return;
-    }
-    res
-      .set("Cache-Control", "no-cache")
-      .set("Content-Disposition", 'attachment; filename="MMXM_Dashboard_Markup.mq5"')
-      .type("text/plain; charset=utf-8")
-      .send(source);
-  });
 });
 
 app.post("/api/telegram/test", async (_req, res) => {
