@@ -202,6 +202,37 @@ export async function loadOandaHistoryBooks(
   return books;
 }
 
+/**
+ * Load a historical window ending at `toSec` (unix sec) for the given pairs.
+ * Used by the read-only /api/backscan endpoint to walk backwards through real OANDA history.
+ */
+export async function loadOandaHistoryWindow(
+  pairs: Pair[],
+  toSec: number,
+  m1Bars = 4320,
+): Promise<PairCandles[]> {
+  if (!oandaConfigured()) throw new Error("OANDA is not configured");
+  const books: PairCandles[] = [];
+  const htfCounts: Record<Exclude<Timeframe, "1m">, number> = {
+    "5m": 1500,
+    "15m": 800,
+    "1H": 800,
+    "4H": 800,
+  };
+  for (const pair of pairs) {
+    const candles = {} as Record<Timeframe, Candle[]>;
+    candles["1m"] = await fetchOandaHistoryPage(pair, "1m", Math.min(m1Bars, OANDA_MAX_COUNT), toSec);
+    await sleep(HISTORY_PAUSE_MS);
+    for (const tf of TIMEFRAMES) {
+      if (tf === "1m") continue;
+      candles[tf] = await fetchOandaHistoryPage(pair, tf, htfCounts[tf], toSec);
+      await sleep(HISTORY_PAUSE_MS);
+    }
+    books.push({ pair, source: "LIVE", sourceLabel: "OANDA history", marketOpen: false, candles });
+  }
+  return books;
+}
+
 /** Page another `bars` 1m candles backwards (older) into every book. Returns bars added to the first book. */
 export async function extendOandaHistory1m(books: PairCandles[], bars = OANDA_MAX_COUNT): Promise<number> {
   let added = 0;

@@ -1,6 +1,6 @@
 import { analyzeTimeframe } from "./analyze";
 import { TF_MINUTES } from "./candles";
-import { scanMarket, type PairCandles } from "./engine";
+import { h1SweepInto4hFvg, scanMarket, type PairCandles } from "./engine";
 import { isFxWeekend } from "./sessions";
 import { buildAlertSnapshot } from "./snapshot";
 import type { AlertSnapshot, Candle, Grade, Pair, Timeframe, TradePlan } from "./types";
@@ -204,4 +204,250 @@ export function findLatestHistoricalSetup(
   result.found = { plan: firstPlan, snapshot, atSec };
   result.elapsedMs = Date.now() - started;
   return result;
+}
+
+export interface GateStats {
+  minutesEvaluated: number;
+  h1Cisd: number;
+  h4Poi: number;
+  h1Eq: number;
+  m15Aligned: number;
+  m5Clear: number;
+  m1Cisd: number;
+  rrRejected: number;
+  validSetups: number;
+}
+
+export interface PostAlertOutcome {
+  status: "tp2_hit" | "tp1_hit" | "sl_hit" | "open_after_fill" | "unfilled";
+  filled: boolean;
+  fillTime: number | null;
+  fillPrice: number | null;
+  tp1Time: number | null;
+  tp2Time: number | null;
+  slTime: number | null;
+  barsChecked: number;
+}
+
+export function evaluatePostAlertOutcome(plan: TradePlan, postCandles: Candle[]): PostAlertOutcome {
+  const buy = plan.direction === "buy";
+  let filled = false;
+  let fillTime: number | null = null;
+  let fillPrice: number | null = null;
+  let tp1Time: number | null = null;
+  let tp2Time: number | null = null;
+  let slTime: number | null = null;
+
+  for (const c of postCandles) {
+    if (!filled) {
+      // If price already hits SL before ever filling, treat as invalidated/unfilled.
+      const slPre = buy ? c.low <= plan.stop : c.high >= plan.stop;
+      const touchedZone = c.low <= plan.entryHigh && c.high >= plan.entryLow;
+      if (touchedZone) {
+        filled = true;
+        fillTime = c.time;
+        fillPrice = plan.entry;
+      } else if (slPre) {
+        break;
+      } else {
+        continue;
+      }
+    }
+    const slHit = buy ? c.low <= plan.stop : c.high >= plan.stop;
+    const tp1Hit = buy ? c.high >= plan.partial : c.low <= plan.partial;
+    const tp2Hit = buy ? c.high >= plan.dol : c.low <= plan.dol;
+    if (slHit) {
+      slTime = c.time;
+      break;
+    }
+    if (tp1Hit && tp1Time === null) tp1Time = c.time;
+    if (tp2Hit) {
+      tp2Time = c.time;
+      break;
+    }
+  }
+
+  const status: PostAlertOutcome["status"] = !filled
+    ? "unfilled"
+    : tp2Time !== null
+      ? "tp2_hit"
+      : slTime !== null
+        ? "sl_hit"
+        : tp1Time !== null
+          ? "tp1_hit"
+          : "open_after_fill";
+
+  return { status, filled, fillTime, fillPrice, tp1Time, tp2Time, slTime, barsChecked: postCandles.length };
+}
+
+export interface WindowBackscanResult {
+  found: HistoricalSetup | null;
+  scannedFrom: number | null;
+  scannedTo: number | null;
+  minutesScanned: number;
+  nextTo: number | null;
+  gateStats: Record<Pair, GateStats>;
+  elapsedMs: number;
+}
+
+function emptyGateStats(): GateStats {
+  return {
+    minutesEvaluated: 0,
+    h1Cisd: 0,
+    h4Poi: 0,
+    h1Eq: 0,
+    m15Aligned: 0,
+    m5Clear: 0,
+    m1Cisd: 0,
+    rrRejected: 0,
+    validSetups: 0,
+  };
+}
+
+/**
+ * Walk backwards across both EUR/USD & GBP/USD in a loaded OANDA window and return the most recent
+ * setup passing ALL strict rules (default grades A / A+ / A++), plus compact per-pair gate stats.
+ */
+export function backscanWindow(
+  books: PairCandles[],
+  options: { grades?: Grade[]; deadlineMs?: number } = {},
+): WindowBackscanResult {
+  const started = Date.now();
+  const grades: Grade[] = options.grades?.length ? options.grades : ["A", "A+", "A++"];
+  const gateStats: Record<Pair, GateStats> = {
+    "EUR/USD": emptyGateStats(),
+    "GBP/USD": emptyGateStats(),
+  };
+
+  // Build unified descending timeline of 1m timestamps where both pairs have >= MIN_LOOKBACK_1M bars.
+  const eu = books.find((b) => b.pair === "EUR/USD");
+  const gu = books.find((b) => b.pair === "GBP/USD");
+  const primary = eu?.candles["1m"] ?? gu?.candles["1m"] ?? [];
+  const minIndex = Math.min(MIN_LOOKBACK_1M, Math.max(0, primary.length - 1));
+  if (primary.length <= minIndex) {
+    return {
+      found: null,
+      scannedFrom: null,
+      scannedTo: null,
+      minutesScanned: 0,
+      nextTo: primary[0]?.time ? primary[0].time - 60 : null,
+      gateStats,
+      elapsedMs: Date.now() - started,
+    };
+  }
+
+  // Memoized HTF (1H CISD + 4H FVG POI) check per pair keyed by closed 1H bar count.
+  const htfMemo: Record<Pair, Map<number, { h1Cisd: boolean; h4Poi: boolean }>> = {
+    "EUR/USD": new Map(),
+    "GBP/USD": new Map(),
+  };
+  const htfCheck = (book: PairCandles, t: number) => {
+    const h1All = book.candles["1H"];
+    const h4All = book.candles["4H"];
+    const end1h = closedCount(h1All, "1H", t + 60);
+    const memo = htfMemo[book.pair];
+    const hit = memo.get(end1h);
+    if (hit) return hit;
+    const h1Slice = h1All.slice(Math.max(0, end1h - WINDOW_BARS["1H"]), end1h);
+    const st1 = analyzeTimeframe(h1Slice, book.pair, "1H", null, null);
+    const h1Cisd = Boolean(st1.cisd) && !st1.chop;
+    let h4Poi = false;
+    if (h1Cisd && st1.cisd) {
+      const end4h = closedCount(h4All, "4H", t + 60);
+      const h4Slice = h4All.slice(Math.max(0, end4h - WINDOW_BARS["4H"]), end4h);
+      const st4 = analyzeTimeframe(h4Slice, book.pair, "4H", null, null);
+      h4Poi = Boolean(h1SweepInto4hFvg(st4, h1Slice[st1.cisd.sweepIndex], st1.cisd.direction));
+    }
+    const val = { h1Cisd, h4Poi };
+    memo.set(end1h, val);
+    return val;
+  };
+
+  let scannedFrom: number | null = null;
+  let scannedTo: number | null = null;
+  let minutesScanned = 0;
+  let found: HistoricalSetup | null = null;
+
+  for (let i = primary.length - 1; i >= minIndex; i--) {
+    const t = primary[i].time;
+    if (scannedTo === null) scannedTo = t;
+    scannedFrom = t;
+    minutesScanned++;
+    if (isFxWeekend(t)) continue;
+    if (minutesScanned % 40 === 0 && options.deadlineMs && Date.now() > options.deadlineMs) break;
+
+    let anyHtf = false;
+    for (const book of books) {
+      const g = gateStats[book.pair];
+      g.minutesEvaluated++;
+      const h = htfCheck(book, t);
+      if (h.h1Cisd) g.h1Cisd++;
+      if (h.h4Poi) {
+        g.h4Poi++;
+        anyHtf = true;
+      }
+    }
+    if (!anyHtf) continue;
+
+    const { pairs } = scanMarket(sliceBooksAt(books, t), t);
+    for (const scan of pairs) {
+      const g = gateStats[scan.pair];
+      const h1 = scan.timeframes["1H"];
+      const m15 = scan.timeframes["15m"];
+      const m1 = scan.timeframes["1m"];
+      const draw = h1.cisd?.direction ?? null;
+      if (draw && h1.equilibrium) {
+        const eqOk = draw === "buy" ? scan.price <= h1.equilibrium.eq : scan.price >= h1.equilibrium.eq;
+        if (eqOk) g.h1Eq++;
+      }
+      if (draw && (m15.cisd?.direction === draw || m15.turtleSoup?.direction === draw)) g.m15Aligned++;
+      if (scan.roadblock !== "blocked") g.m5Clear++;
+      if (draw && (m1.cisd?.direction === draw || m1.earlySmtCisd?.direction === draw || m1.structuralCisd?.direction === draw)) {
+        g.m1Cisd++;
+      }
+      if (scan.rejected) g.rrRejected++;
+      if (scan.setup && scan.setup.rrOk && grades.includes(scan.setup.grade)) {
+        g.validSetups++;
+        if (!found) {
+          // Refine backwards to the first bar of this setup's contiguous trigger run.
+          let firstPlan = scan.setup;
+          let firstIdx = i;
+          for (let j = i - 1; j >= minIndex; j--) {
+            const tj = primary[j].time;
+            if (isFxWeekend(tj)) break;
+            const prev = scanMarket(sliceBooksAt(books, tj), tj, scan.pair).pairs[0]?.setup;
+            if (
+              prev &&
+              prev.rrOk &&
+              grades.includes(prev.grade) &&
+              prev.direction === scan.setup.direction &&
+              prev.triggerTime === scan.setup.triggerTime
+            ) {
+              firstPlan = prev;
+              firstIdx = j;
+            } else break;
+          }
+          const atSec = primary[firstIdx].time;
+          const targetBook = books.find((b) => b.pair === scan.pair)!;
+          const m1All = targetBook.candles["1m"];
+          const upTo = closedCount(m1All, "1m", atSec + 60);
+          const snapshot = buildAlertSnapshot(firstPlan, m1All.slice(Math.max(0, upTo - 1000), upTo), atSec);
+          found = { plan: firstPlan, snapshot, atSec };
+        }
+      }
+    }
+    if (found) break;
+  }
+
+  // Next pagination cursor overlaps by 360 minutes so we never miss a setup across window boundaries.
+  const nextTo = scannedFrom !== null ? scannedFrom + 360 * 60 : null;
+  return {
+    found,
+    scannedFrom,
+    scannedTo,
+    minutesScanned,
+    nextTo,
+    gateStats,
+    elapsedMs: Date.now() - started,
+  };
 }

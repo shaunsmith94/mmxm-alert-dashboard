@@ -1,7 +1,9 @@
 import express from "express";
 import path from "node:path";
 import { fileURLToPath } from "node:url";
-import { PAIRS, TIMEFRAMES, type Pair, type Timeframe } from "../src/mmxm/types";
+import { PAIRS, TIMEFRAMES, type Grade, type Pair, type Timeframe } from "../src/mmxm/types";
+import { backscanWindow, evaluatePostAlertOutcome } from "../src/mmxm/backscan";
+import { fetchOandaHistoryPage, loadOandaHistoryWindow, oandaConfigured } from "./feeds";
 import { getAlertSnapshot, getChart, getState, HistoricalTestError, runScan, sendTestAlert, startPolling } from "./scanner";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
@@ -47,6 +49,37 @@ app.get("/api/alerts/snapshot", (req, res) => {
     return;
   }
   res.json(snapshot);
+});
+
+app.get("/api/backscan", async (req, res) => {
+  if (!oandaConfigured()) {
+    res.status(503).json({ error: "OANDA is not configured" });
+    return;
+  }
+  const toSec = Number(req.query.to) > 0 ? Math.floor(Number(req.query.to)) : Math.floor(Date.now() / 1000);
+  const bars = Math.min(5000, Math.max(600, Number(req.query.bars) || 4320));
+  const rawGrades = String(req.query.grades || "A,A+,A++")
+    .split(",")
+    .map((s) => s.trim())
+    .filter((s): s is Grade => s === "A" || s === "A+" || s === "A++");
+  const grades: Grade[] = rawGrades.length ? rawGrades : ["A", "A+", "A++"];
+  try {
+    const books = await loadOandaHistoryWindow(["EUR/USD", "GBP/USD"], toSec, bars);
+    const result = backscanWindow(books, { grades, deadlineMs: Date.now() + 25_000 });
+    if (result.found) {
+      const { plan, atSec } = result.found;
+      const forwardEnd = Math.min(Math.floor(Date.now() / 1000), atSec + 12 * 3600);
+      const forwardAll = await fetchOandaHistoryPage(plan.pair, "1m", 720, forwardEnd);
+      const postCandles = forwardAll.filter((c) => c.time > atSec);
+      const outcome = evaluatePostAlertOutcome(plan, postCandles);
+      res.json({ ...result, outcome, postCandles });
+      return;
+    }
+    res.json({ ...result, outcome: null, postCandles: [] });
+  } catch (err) {
+    console.error("backscan failed", err);
+    res.status(500).json({ error: err instanceof Error ? err.message : "Backscan failed" });
+  }
 });
 
 app.post("/api/telegram/test", async (_req, res) => {
