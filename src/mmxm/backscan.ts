@@ -160,7 +160,7 @@ export function findLatestHistoricalSetup(
     if (result.latestSec === null) result.latestSec = t;
     result.earliestSec = t;
     result.candlesScanned++;
-    if (isFxWeekend(t) && targetPair !== "BTC/USD") continue;
+    if (isFxWeekend(t)) continue;
     if (!h1Eligible(t)) continue;
     if (result.stepsScanned % 20 === 0 && options.deadlineMs && Date.now() > options.deadlineMs) {
       result.timedOut = true;
@@ -185,7 +185,7 @@ export function findLatestHistoricalSetup(
   let firstPlan: TradePlan = hitPlan;
   for (let j = hitIndex - 1; j >= minIndex; j--) {
     const t = m1[j].time;
-    if (isFxWeekend(t) && targetPair !== "BTC/USD") break;
+    if (isFxWeekend(t)) break;
     result.stepsScanned++;
     const plan = evaluate(t);
     if (

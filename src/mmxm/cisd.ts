@@ -1,6 +1,6 @@
 import { isBearish, isBullish } from "./candles";
 import { lastSwing, sweptHigh, sweptLow } from "./swings";
-import type { Candle, CisdEvent, CisdMode, Direction, MssEvent, Swing } from "./types";
+import type { Candle, CisdEvent, CisdMode, Direction, IrlSweepEvent, MssEvent, Swing } from "./types";
 
 interface Series {
   start: number;
@@ -39,44 +39,82 @@ function confirmClose(
   return null;
 }
 
+/** True iff `breakIndex` is the first candle after `swing.index` to exceed `swing.price`. */
+export function isFreshBreak(candles: Candle[], swing: Pick<Swing, "index" | "price" | "kind">, breakIndex: number): boolean {
+  if (breakIndex <= swing.index) return false;
+  for (let k = swing.index + 1; k < breakIndex; k++) {
+    if (swing.kind === "high" && candles[k].high > swing.price) return false;
+    if (swing.kind === "low" && candles[k].low < swing.price) return false;
+  }
+  return true;
+}
+
+/** True when a candle after CISD confirmation closes beyond the sweep candle's extreme, invalidating the model. */
+function isCisdInvalidated(
+  candles: Candle[],
+  direction: Direction,
+  sweepIndex: number,
+  confirmIndex: number,
+): boolean {
+  const sweepExtreme = direction === "buy" ? candles[sweepIndex].low : candles[sweepIndex].high;
+  for (let k = confirmIndex + 1; k < candles.length; k++) {
+    if (direction === "buy" && candles[k].close < sweepExtreme) return true;
+    if (direction === "sell" && candles[k].close > sweepExtreme) return true;
+  }
+  return false;
+}
+
 function findSweep(
   candles: Candle[],
   swings: Swing[],
   kind: "high" | "low",
-  preferErl = false,
+  requireErl = false,
   lookback = 180,
 ): { sweepIndex: number; swing: Swing } | null {
   const start = Math.max(0, candles.length - lookback);
   for (let i = candles.length - 1; i >= start; i--) {
-    const swing =
-      (preferErl ? lastSwing(swings, kind, "ERL", i) : null) ?? lastSwing(swings, kind, undefined, i);
-    if (!swing) continue;
-    if (kind === "high" && sweptHigh(candles[i], swing.price)) return { sweepIndex: i, swing };
-    if (kind === "low" && sweptLow(candles[i], swing.price)) return { sweepIndex: i, swing };
+    for (let sIdx = swings.length - 1; sIdx >= 0; sIdx--) {
+      const swing = swings[sIdx];
+      if (swing.index >= i) continue;
+      if (swing.kind !== kind) continue;
+      if (requireErl && swing.range !== "ERL") continue;
+      const swept = kind === "high" ? sweptHigh(candles[i], swing.price) : sweptLow(candles[i], swing.price);
+      if (!swept) continue;
+      if (!isFreshBreak(candles, swing, i)) continue;
+      return { sweepIndex: i, swing };
+    }
   }
   return null;
 }
 
 /**
  * Standard CISD:
- * Bearish: sweep buy-side -> body close below last series of up-closed candles before the sweep.
- * Bullish: sweep sell-side -> body close above last series of down-closed candles before the sweep.
+ * Bearish: fresh sweep of buy-side -> displacement & body close (on a later bar) below last up-closed series.
+ * Bullish: fresh sweep of sell-side -> displacement & body close (on a later bar) above last down-closed series.
+ * When `requireErl` is true (4H/1H), only ERL swings qualify (no fallback to IRL).
+ * When `maxAgeBars` is set (e.g. 6 on 1H), stale models older than maxAgeBars are expired.
  */
 export function detectStandardCisd(
   candles: Candle[],
   swings: Swing[],
-  preferErl = false,
+  requireErl = false,
+  maxAgeBars?: number,
 ): CisdEvent | null {
-  const buySweep = findSweep(candles, swings, "high", preferErl);
-  const sellSweep = findSweep(candles, swings, "low", preferErl);
+  const buySweep = findSweep(candles, swings, "high", requireErl);
+  const sellSweep = findSweep(candles, swings, "low", requireErl);
 
   const candidates: CisdEvent[] = [];
 
   if (buySweep) {
     const series = lastSeriesBefore(candles, buySweep.sweepIndex, "bullish");
     if (series) {
-      const confirm = confirmClose(candles, buySweep.sweepIndex, "sell", series.level);
-      if (confirm !== null) {
+      // Strictly after the sweep candle (confirmIndex > sweepIndex)
+      const confirm = confirmClose(candles, buySweep.sweepIndex + 1, "sell", series.level);
+      if (
+        confirm !== null &&
+        !isCisdInvalidated(candles, "sell", buySweep.sweepIndex, confirm) &&
+        (maxAgeBars === undefined || candles.length - 1 - confirm <= maxAgeBars)
+      ) {
         candidates.push({
           mode: "standard",
           direction: "sell",
@@ -95,8 +133,13 @@ export function detectStandardCisd(
   if (sellSweep) {
     const series = lastSeriesBefore(candles, sellSweep.sweepIndex, "bearish");
     if (series) {
-      const confirm = confirmClose(candles, sellSweep.sweepIndex, "buy", series.level);
-      if (confirm !== null) {
+      // Strictly after the sweep candle (confirmIndex > sweepIndex)
+      const confirm = confirmClose(candles, sellSweep.sweepIndex + 1, "buy", series.level);
+      if (
+        confirm !== null &&
+        !isCisdInvalidated(candles, "buy", sellSweep.sweepIndex, confirm) &&
+        (maxAgeBars === undefined || candles.length - 1 - confirm <= maxAgeBars)
+      ) {
         candidates.push({
           mode: "standard",
           direction: "buy",
@@ -130,8 +173,9 @@ export function detectEarlySmtCisd(
     direction === "sell" ? "bullish" : "bearish",
   );
   if (!series) return null;
-  const confirm = confirmClose(candles, smtIndex, direction, series.level);
+  const confirm = confirmClose(candles, smtIndex + 1, direction, series.level);
   if (confirm === null) return null;
+  if (isCisdInvalidated(candles, direction, smtIndex, confirm)) return null;
   return {
     mode: "early_smt",
     direction,
@@ -158,8 +202,9 @@ export function detectStructuralCisd(
       ? lastSwing(swings, "low", undefined, smtIndex)
       : lastSwing(swings, "high", undefined, smtIndex);
   if (!prior) return null;
-  const confirm = confirmClose(candles, smtIndex, direction, prior.price);
+  const confirm = confirmClose(candles, smtIndex + 1, direction, prior.price);
   if (confirm === null) return null;
+  if (isCisdInvalidated(candles, direction, smtIndex, confirm)) return null;
   const series = lastSeriesBefore(
     candles,
     smtIndex + 1,
@@ -176,6 +221,70 @@ export function detectStructuralCisd(
     seriesStart: series?.start ?? prior.index,
     seriesEnd: series?.end ?? prior.index,
   };
+}
+
+/**
+ * Post-CISD internal range liquidity (IRL) sweep:
+ * After CISD confirms at `confirmIndex`, price must sweep an untouched internal swing
+ * against the new directional draw (internal low for BUY, internal high for SELL) without
+ * invalidating the protected sweep extreme.
+ */
+export function findPostCisdIrlSweep(
+  candles: Candle[],
+  swings: Swing[],
+  direction: Direction,
+  sweepIndex: number,
+  confirmIndex: number,
+  sweepExtreme: number,
+): IrlSweepEvent | null {
+  const buy = direction === "buy";
+  const kind: "high" | "low" = buy ? "low" : "high";
+
+  // Build candidate internal swings: detected IRL/internal swings + clean 1-bar pivots formed after confirmIndex.
+  const candidates: Array<{ index: number; time: number; price: number; kind: "high" | "low" }> = [];
+  for (const s of swings) {
+    if (s.kind !== kind) continue;
+    if (s.range !== "IRL" && s.index <= sweepIndex) continue;
+    if (buy ? s.price <= sweepExtreme : s.price >= sweepExtreme) continue;
+    candidates.push(s);
+  }
+  for (let k = Math.max(confirmIndex + 1, 1); k < candles.length - 1; k++) {
+    const prev = candles[k - 1];
+    const curr = candles[k];
+    const next = candles[k + 1];
+    if (buy && curr.low < prev.low && curr.low < next.low && curr.low > sweepExtreme) {
+      if (!candidates.some((s) => s.index === k)) {
+        candidates.push({ index: k, time: curr.time, price: curr.low, kind: "low" });
+      }
+    } else if (!buy && curr.high > prev.high && curr.high > next.high && curr.high < sweepExtreme) {
+      if (!candidates.some((s) => s.index === k)) {
+        candidates.push({ index: k, time: curr.time, price: curr.high, kind: "high" });
+      }
+    }
+  }
+  candidates.sort((a, b) => a.index - b.index);
+
+  for (let i = confirmIndex + 1; i < candles.length; i++) {
+    const c = candles[i];
+    // If price already broke the protected sweep extreme, stop looking.
+    if (buy ? c.low <= sweepExtreme : c.high >= sweepExtreme) return null;
+
+    for (let sIdx = candidates.length - 1; sIdx >= 0; sIdx--) {
+      const s = candidates[sIdx];
+      if (s.index >= i) continue;
+      const swept = buy ? c.low < s.price : c.high > s.price;
+      if (!swept) continue;
+      if (!isFreshBreak(candles, s, i)) continue;
+      return {
+        index: i,
+        time: c.time,
+        price: buy ? c.low : c.high,
+        level: s.price,
+        swingTime: s.time,
+      };
+    }
+  }
+  return null;
 }
 
 /**

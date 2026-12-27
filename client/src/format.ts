@@ -1,8 +1,6 @@
 import type { CisdMode, Pair } from "../../src/mmxm/types";
 
-export function px(pair: Pair, value: number): string {
-  if (pair === "BTC/USD") return value.toFixed(1);
-  if (pair === "XAU/USD") return value.toFixed(2);
+export function px(_pair: Pair, value: number): string {
   return value.toFixed(5);
 }
 

@@ -47,27 +47,19 @@ export function aggregate(candles: Candle[], minutes: number): Candle[] {
   return out;
 }
 
-export function pipSize(pair: Pair): number {
-  if (pair === "XAU/USD") return 0.1;
-  if (pair === "BTC/USD") return 1;
+export function pipSize(_pair: Pair): number {
   return 0.0001;
 }
 
-export function equalTolerance(pair: Pair, price: number): number {
-  if (pair === "BTC/USD") return Math.max(8, price * 0.00015);
-  if (pair === "XAU/USD") return 0.25;
+export function equalTolerance(_pair: Pair, _price: number): number {
   return 0.00004;
 }
 
-export function formatPrice(pair: Pair, price: number): string {
-  if (pair === "BTC/USD") return price.toFixed(1);
-  if (pair === "XAU/USD") return price.toFixed(2);
+export function formatPrice(_pair: Pair, price: number): string {
   return price.toFixed(5);
 }
 
-export function decimals(pair: Pair): number {
-  if (pair === "BTC/USD") return 1;
-  if (pair === "XAU/USD") return 2;
+export function decimals(_pair: Pair): number {
   return 5;
 }
 

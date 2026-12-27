@@ -4,6 +4,7 @@ import { formatPlan, scanMarket, type PairCandles } from "../src/mmxm/engine";
 import { sanitizeCandles } from "../src/mmxm/candles";
 import { buildAlertSnapshot, mergeLiveCandlesIntoSnapshot } from "../src/mmxm/snapshot";
 import { formatLondon, sessionAt } from "../src/mmxm/sessions";
+import { PAIRS } from "../src/mmxm/types";
 import type { AlertRecord, AlertSnapshot, Candle, ChartPayload, DashboardState, Grade, Pair, Timeframe, TradePlan } from "../src/mmxm/types";
 import { extendOandaHistory1m, loadBooks, loadOandaHistoryBooks, oandaConfigured, telegramConfigured } from "./feeds";
 import { findLatestHistoricalSetup, type HistoricalSetup } from "../src/mmxm/backscan";
@@ -15,6 +16,9 @@ const ALERT_FILE = path.join(DATA_DIR, "alerts.json");
 const MAX_ALERTS = 200;
 const PUBLIC_URL = (process.env.PUBLIC_URL || "https://mmxm-alert-dashboard.onrender.com").replace(/\/$/, "");
 
+/** Cooldown per pair & direction (seconds) so the same move never spams duplicate alerts. */
+export const ALERT_COOLDOWN_SEC = 45 * 60;
+
 /** Direct link that opens the alert's live annotated chart on the dashboard. */
 export function liveChartLink(id: string): string {
   return "Live annotated chart: " + PUBLIC_URL + "/?alert=" + encodeURIComponent(id);
@@ -23,6 +27,49 @@ export function liveChartLink(id: string): string {
 function isTestAlert(a: AlertRecord): boolean {
   return a.telegram === "test" || a.id.startsWith("test-") || Boolean(a.testKind);
 }
+
+function isSupportedPair(pair: unknown): pair is Pair {
+  return typeof pair === "string" && (PAIRS as readonly string[]).includes(pair);
+}
+
+/** Stable anchor key for a 1H model move (pair + direction + 1H sweep/CISD timestamps). */
+export function moveKey(plan: TradePlan): string {
+  const h1Sweep = plan.trigger?.htf?.h1SweepTime ?? "none";
+  const h1Cisd = plan.trigger?.htf?.h1CisdTime ?? "none";
+  return `${plan.pair}|${plan.direction}|${h1Sweep}|${h1Cisd}`;
+}
+
+/**
+ * Deduplication & cooldown gate:
+ * - Blocks exact duplicate plan IDs
+ * - Blocks any second alert on the same 1H model (even across Standard / Early SMT / Structural modes)
+ * - Enforces a per-pair, per-direction cooldown window (`ALERT_COOLDOWN_SEC`)
+ */
+export function shouldEmitAlert(
+  plan: TradePlan,
+  existing: AlertRecord[],
+  nowSec: number,
+): { ok: boolean; reason?: "duplicate_id" | "same_1h_model" | "cooldown" } {
+  const live = existing.filter((a) => !isTestAlert(a) && isSupportedPair(a.pair));
+  if (live.some((a) => a.id === plan.id || a.setup?.id === plan.id)) {
+    return { ok: false, reason: "duplicate_id" };
+  }
+  const mk = moveKey(plan);
+  if (live.some((a) => a.setup && moveKey(a.setup) === mk)) {
+    return { ok: false, reason: "same_1h_model" };
+  }
+  const recentSameDir = live.some(
+    (a) =>
+      a.pair === plan.pair &&
+      a.direction === plan.direction &&
+      Math.abs(nowSec - a.createdAt) < ALERT_COOLDOWN_SEC,
+  );
+  if (recentSameDir) {
+    return { ok: false, reason: "cooldown" };
+  }
+  return { ok: true };
+}
+
 /** Only the newest alerts keep their (candle-heavy) chart snapshot, so alerts.json stays small. */
 const MAX_SNAPSHOTS = 60;
 
@@ -31,15 +78,18 @@ let lastScanAt: number | null = null;
 let state: DashboardState | null = null;
 let booksCache: Awaited<ReturnType<typeof loadBooks>> = [];
 const seen = new Set<string>();
+const seenMoves = new Set<string>();
 let alerts: AlertRecord[] = [];
 
 function loadAlerts(): void {
   try {
     if (!fs.existsSync(ALERT_FILE)) return;
     const parsed = JSON.parse(fs.readFileSync(ALERT_FILE, "utf8")) as AlertRecord[];
-    alerts = parsed.slice(-MAX_ALERTS);
+    // Exclude any legacy BTC/USD or XAU/USD alerts cleanly.
+    alerts = parsed.filter((a) => isSupportedPair(a.pair)).slice(-MAX_ALERTS);
     for (const a of alerts) {
       if (a.setup?.id) seen.add(a.setup.id);
+      if (!isTestAlert(a) && a.setup) seenMoves.add(moveKey(a.setup));
     }
   } catch {
     alerts = [];
@@ -48,7 +98,7 @@ function loadAlerts(): void {
 
 function saveAlerts(): void {
   fs.mkdirSync(DATA_DIR, { recursive: true });
-  alerts = capAlerts(alerts);
+  alerts = capAlerts(alerts.filter((a) => isSupportedPair(a.pair)));
   fs.writeFileSync(ALERT_FILE, JSON.stringify(alerts));
 }
 
@@ -65,6 +115,7 @@ function capAlerts(list: AlertRecord[]): AlertRecord[] {
 /** Alerts as sent in /api/state: snapshots are fetched on demand (see getAlertSnapshot). */
 function publicAlerts(): AlertRecord[] {
   return alerts
+    .filter((a) => isSupportedPair(a.pair))
     .slice()
     .reverse()
     .map((a) => {
@@ -74,7 +125,7 @@ function publicAlerts(): AlertRecord[] {
 }
 
 export function getAlertSnapshot(id: string, mode: "live" | "snapshot" = "live"): AlertSnapshot | null {
-  const alert = alerts.find((a) => a.id === id);
+  const alert = alerts.find((a) => a.id === id && isSupportedPair(a.pair));
   const stored = alert?.snapshot;
   if (!alert || !stored) return null;
   if (mode === "snapshot") return { ...stored, mode: "snapshot", isLive: false };
@@ -92,8 +143,12 @@ export function getAlertSnapshot(id: string, mode: "live" | "snapshot" = "live")
 loadAlerts();
 
 async function recordSetup(plan: TradePlan, candles1m: Candle[], nowSec: number): Promise<void> {
-  if (seen.has(plan.id)) return;
+  const mk = moveKey(plan);
+  if (seen.has(plan.id) || seenMoves.has(mk)) return;
+  const check = shouldEmitAlert(plan, alerts, nowSec);
+  if (!check.ok) return;
   seen.add(plan.id);
+  seenMoves.add(mk);
   const message = formatPlan(plan) + "\n\n" + liveChartLink(plan.id);
   let snapshot: AlertSnapshot | null = null;
   try {
@@ -128,14 +183,14 @@ export async function runScan(): Promise<DashboardState> {
     const { pairs } = scanMarket(booksCache, nowSec);
     for (const pair of pairs) {
       // Only alert on valid-RR setups from LIVE data while that market is open.
-      // Demo/replay candles and the FX/Gold weekend close must never trigger Telegram.
+      // Demo/replay candles and the FX weekend close must never trigger Telegram.
       if (pair.setup?.rrOk && pair.source === "LIVE" && pair.marketOpen === true) {
         const book = booksCache.find((b) => b.pair === pair.pair);
         await recordSetup(pair.setup, book?.candles["1m"] ?? [], nowSec);
       }
     }
     lastScanAt = nowSec;
-    const demo = pairs.some((p) => p.source === "DEMO" && p.pair !== "BTC/USD");
+    const demo = pairs.some((p) => p.source === "DEMO");
     state = {
       generatedAt: nowSec,
       londonTime: formatLondon(nowSec),
@@ -144,7 +199,7 @@ export async function runScan(): Promise<DashboardState> {
       lastScanAt,
       oandaConfigured: oandaConfigured(),
       telegramConfigured: telegramConfigured(),
-      demoBanner: demo ? "Replay / Demo Data — add OANDA key for live FX & Gold" : null,
+      demoBanner: demo ? "Replay / Demo Data — add OANDA key for live EUR/USD & GBP/USD" : null,
       pairs,
       signals: pairs.flatMap((p) => [p.setup, p.rejected].filter(Boolean) as TradePlan[]),
       alerts: publicAlerts(),
@@ -181,13 +236,9 @@ interface SampleSetup {
   candles1m: Candle[];
 }
 
-/**
- * Pick a verified replay setup for the test alert. Prefers one showing both SMT divergence and
- * 50% EQ validation (GBP/USD BUY first), then any verified setup with SMT, then any verified one.
- */
 function pickSampleSetup(nowSec: number): SampleSetup | null {
   const replay = buildReplayBooks(nowSec);
-  const books: PairCandles[] = (Object.keys(replay) as (keyof typeof replay)[]).map((pair) => ({
+  const books: PairCandles[] = (Object.keys(replay) as Pair[]).map((pair) => ({
     pair,
     source: "DEMO",
     sourceLabel: "Replay / Demo Data",
@@ -207,7 +258,7 @@ function pickSampleSetup(nowSec: number): SampleSetup | null {
     verified.find((p) => hasSmt(p)) ??
     verified[0];
   if (!plan) return null;
-  return { plan, candles1m: replay[plan.pair as keyof typeof replay]?.candles1m ?? [] };
+  return { plan, candles1m: replay[plan.pair]?.candles1m ?? [] };
 }
 
 /** Thrown by the historical test alert when no real setup could be produced. Never falls back to replay data. */
@@ -228,11 +279,6 @@ const HISTORY_SLICE_MS = 400;
 
 const yieldLoop = () => new Promise<void>((resolve) => setImmediate(resolve));
 
-/**
- * Scan real OANDA EUR/USD history (with GBP/USD for SMT) backwards for the most recent A+/A++
- * setup. Starts with 5000 1m candles and pages up to 4 pages (20,000 1m candles) further back.
- * The CPU-heavy scan runs in short slices so the server keeps answering other requests.
- */
 interface HistoryProgress {
   books: PairCandles[];
   beforeSec: number | undefined;
@@ -245,7 +291,6 @@ interface HistoryProgress {
   updatedAt: number;
 }
 
-/** Progress of a backscan that hit the request time budget, so the next call resumes instead of restarting. */
 let historyProgress: HistoryProgress | null = null;
 const HISTORY_RESUME_MS = 20 * 60_000;
 
@@ -322,7 +367,6 @@ export async function findRealHistoricalSetup(): Promise<{
   }
 
   prog.updatedAt = Date.now();
-  // A timed-out scan keeps its place; a finished (exhausted) one does not.
   historyProgress = timedOut ? prog : null;
   const { earliestSec, latestSec, candlesScanned, pages, bestValid, bestRejected } = prog;
   const range =
@@ -379,7 +423,6 @@ async function sendHistoricalTestAlert(): Promise<AlertRecord> {
 }
 
 export async function sendTestAlert(): Promise<AlertRecord> {
-  // With OANDA configured the test alert is always a REAL past setup — never synthetic replay data.
   if (oandaConfigured()) return sendHistoricalTestAlert();
   const nowSec = Math.floor(Date.now() / 1000);
   let sample: SampleSetup | null = null;

@@ -2,30 +2,53 @@ import { detectStandardCisd, detectEarlySmtCisd, detectStructuralCisd, detectMss
 import { currentLegEquilibrium } from "./equilibrium";
 import { pipSize } from "./candles";
 import { detectFvgs } from "./fvg";
-import { detectSwings, lastSwing } from "./swings";
+import { detectSwings } from "./swings";
 import { detectTurtleSoup } from "./turtle";
 import type {
   Alignment,
   Candle,
-  CisdEvent,
   Direction,
   Pair,
   SmtEvent,
+  Swing,
   Timeframe,
   TimeframeState,
 } from "./types";
 import { smtIndexForPair } from "./smt";
 
-function choppy(candles: Candle[], cisd: CisdEvent | null, swingsCount: number): boolean {
-  if (candles.length < 20) return true;
-  const window = candles.slice(-24);
+export const CHOP_WINDOW = 16;
+
+/**
+ * Rolling-window chop detector: inspects the most recent 16 bars rather than the entire history.
+ * Flags sideways, low-efficiency price action with back-and-forth swings or alternating bars.
+ */
+export function isChoppyWindow(candles: Candle[], swings: Swing[]): boolean {
+  if (candles.length < CHOP_WINDOW) return true;
+  const startIdx = candles.length - CHOP_WINDOW;
+  const window = candles.slice(startIdx);
   const high = Math.max(...window.map((c) => c.high));
   const low = Math.min(...window.map((c) => c.low));
   const range = high - low;
   if (range <= 0) return true;
   const net = Math.abs(window[window.length - 1].close - window[0].open);
-  const overlapping = net / range < 0.22;
-  return overlapping && !cisd && swingsCount < 3;
+  const efficiency = net / range;
+  if (efficiency >= 0.2) return false;
+
+  const recentSwings = swings.filter((s) => s.index >= startIdx);
+  let flips = 0;
+  let dirs = 0;
+  let prevDir = 0;
+  for (const c of window) {
+    const dir = c.close > c.open ? 1 : c.close < c.open ? -1 : 0;
+    if (dir === 0) continue;
+    if (prevDir !== 0) {
+      dirs++;
+      if (dir !== prevDir) flips++;
+    }
+    prevDir = dir;
+  }
+  const flipRatio = dirs > 0 ? flips / dirs : 0;
+  return recentSwings.length >= 3 && flipRatio >= 0.55;
 }
 
 export function analyzeTimeframe(
@@ -38,11 +61,12 @@ export function analyzeTimeframe(
   const swings = detectSwings(candles, pair);
   const fvgs = detectFvgs(candles, pipSize(pair) * 0.8, timeframe === "1m" ? 240 : 160);
   const equilibrium = currentLegEquilibrium(candles, swings);
-  const preferErl = timeframe === "4H" || timeframe === "1H";
-  const cisd = detectStandardCisd(candles, swings, preferErl);
-  let earlySmtCisd: CisdEvent | null = null;
-  let structuralCisd: CisdEvent | null = null;
-  if (smt && (pair === "EUR/USD" || pair === "GBP/USD") && pair === smt.laggingPair) {
+  const requireErl = timeframe === "4H" || timeframe === "1H";
+  const maxAgeBars = timeframe === "1H" ? 6 : undefined;
+  const cisd = detectStandardCisd(candles, swings, requireErl, maxAgeBars);
+  let earlySmtCisd = null;
+  let structuralCisd = null;
+  if (smt && pair === smt.laggingPair) {
     const idx = smtIndexForPair(candles, smt, pair);
     if (idx >= 0) {
       earlySmtCisd = detectEarlySmtCisd(candles, idx, smt.direction);
@@ -51,7 +75,7 @@ export function analyzeTimeframe(
   }
   const mss = detectMss(candles, swings, cisd);
   const turtleSoup = detectTurtleSoup(candles, swings, fvgs, htfDraw);
-  const chop = choppy(candles, cisd, swings.length);
+  const chop = isChoppyWindow(candles, swings);
   let alignment: Alignment = "neutral";
   if (chop) alignment = "chop";
   else if (cisd) alignment = cisd.direction;
@@ -77,6 +101,7 @@ export function analyzeTimeframe(
 }
 
 export function htfDrawFrom1h(state: TimeframeState): Direction | null {
+  if (state.chop) return null;
   if (state.cisd) return state.cisd.direction;
   return null;
 }
@@ -98,7 +123,6 @@ export function originDol(
   const erl = swings.filter((s) => s.range === "ERL");
   const pool = erl.length ? erl : swings;
   if (pool.length) {
-    // Most recent qualifying external swing (same preference as before).
     return pool.reduce((a, b) => (b.index > a.index ? b : a)).price;
   }
   const eqEdge = direction === "buy" ? state.equilibrium?.high : state.equilibrium?.low;

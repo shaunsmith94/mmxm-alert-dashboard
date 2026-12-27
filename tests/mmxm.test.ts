@@ -138,37 +138,18 @@ describe("Sessions", () => {
 });
 
 describe("Replay scanner", () => {
-  it("builds EU/GU/XAU books and runs the multi-timeframe scan", () => {
+  it("builds EU/GU books and runs the multi-timeframe scan", () => {
     const now = Date.UTC(2026, 11, 18, 16, 0, 0) / 1000;
     const replay = buildReplayBooks(now);
-    const books: PairCandles[] = (["EUR/USD", "GBP/USD", "XAU/USD"] as Pair[]).map((pair) => ({
+    const books: PairCandles[] = (["EUR/USD", "GBP/USD"] as Pair[]).map((pair) => ({
       pair,
       source: "DEMO",
       sourceLabel: "demo",
       marketOpen: true,
-      candles: replay[pair as "EUR/USD"].byTf,
+      candles: replay[pair].byTf,
     }));
-    const btc1m = replay["EUR/USD"].candles1m.map((x) => ({
-      ...x,
-      open: x.open * 60000,
-      high: x.high * 60000,
-      low: x.low * 60000,
-      close: x.close * 60000,
-    }));
-    const btc = {} as Record<Timeframe, Candle[]>;
-    for (const tf of TIMEFRAMES) {
-      const minutes = tf === "1m" ? 1 : tf === "5m" ? 5 : tf === "15m" ? 15 : tf === "1H" ? 60 : 240;
-      btc[tf] = aggregate(btc1m, minutes);
-    }
-    books.push({
-      pair: "BTC/USD",
-      source: "DEMO",
-      sourceLabel: "demo",
-      marketOpen: true,
-      candles: btc,
-    });
     const result = scanMarket(books, now);
-    expect(result.pairs).toHaveLength(4);
+    expect(result.pairs).toHaveLength(2);
     for (const pair of result.pairs) {
       expect(pair.timeframes["1H"].fvgs).toBeDefined();
       expect(pair.session).toBeTruthy();
@@ -203,7 +184,7 @@ describe("Chart candle validity", () => {
     const { sanitizeCandles } = await import("../src/mmxm/candles");
     const now = Math.floor(Date.UTC(2026, 11, 19, 21, 0, 0) / 1000);
     const replay = buildReplayBooks(now);
-    for (const pair of ["EUR/USD", "GBP/USD", "XAU/USD"] as const) {
+    for (const pair of ["EUR/USD", "GBP/USD"] as const) {
       for (const tf of TIMEFRAMES) {
         const candles = sanitizeCandles(replay[pair].byTf[tf]);
         expect(candles.length).toBeGreaterThan(0);

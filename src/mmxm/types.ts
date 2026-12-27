@@ -1,4 +1,4 @@
-export const PAIRS = ["EUR/USD", "GBP/USD", "XAU/USD", "BTC/USD"] as const;
+export const PAIRS = ["EUR/USD", "GBP/USD"] as const;
 export type Pair = (typeof PAIRS)[number];
 
 export const TIMEFRAMES = ["4H", "1H", "15m", "5m", "1m"] as const;
@@ -65,6 +65,14 @@ export interface CisdEvent {
   seriesEnd: number;
 }
 
+export interface IrlSweepEvent {
+  index: number;
+  time: number;
+  price: number;
+  level: number;
+  swingTime: number;
+}
+
 export interface MssEvent {
   direction: Direction;
   breakIndex: number;
@@ -124,7 +132,7 @@ export interface CurrentLeg {
   sweepTime: number;
   /** Candle that printed the displacement extreme before the pullback. */
   peakTime: number;
-  /** First candle after the CISD that retraced into the 50% EQ (null: pullback has not happened yet). */
+  /** First candle after the CISD (+ post-CISD IRL sweep) that retraced into the 50% EQ (null: pullback has not happened yet). */
   pullbackTime: number | null;
   /** Pullback candle extreme (BUY: its low, SELL: its high). */
   pullbackPrice: number | null;
@@ -144,6 +152,13 @@ export interface TradeTrigger {
   };
   deliverySeries: { startTime: number; endTime: number; high: number; low: number; level: number } | null;
   cisd: { time: number; close: number; level: number; mode: CisdMode };
+  /** Post-CISD internal range liquidity sweep occurring after CISD and before/at 50% EQ rebalance. */
+  irlSweep?: {
+    time: number;
+    price: number;
+    level: number;
+    swingTime: number;
+  } | null;
   /** Swing price the protected stop loss sits beyond. */
   protectedSwing: number;
   /** SMT divergence aligned with this setup, when evident (EUR/USD vs GBP/USD only). */
@@ -218,7 +233,17 @@ export interface TradePlan {
   trigger?: TradeTrigger;
 }
 
-export type MarkerRole = "sweep" | "smt" | "eq" | "delivery_series" | "cisd" | "displacement" | "fvg_inversion" | "entry" | "outcome";
+export type MarkerRole =
+  | "sweep"
+  | "smt"
+  | "eq"
+  | "delivery_series"
+  | "cisd"
+  | "irl_sweep"
+  | "displacement"
+  | "fvg_inversion"
+  | "entry"
+  | "outcome";
 
 export interface SnapshotMarker {
   /** 1-based number shown on the chart and in the legend. */
@@ -258,7 +283,7 @@ export interface SnapshotReason {
 }
 
 export interface SnapshotValidation {
-  key: "eq" | "htf_eq" | "smt";
+  key: "eq" | "htf_eq" | "smt" | "irl_sweep";
   ok: boolean;
   label: string;
   detail: string;
@@ -285,26 +310,24 @@ export interface TradeStatus {
 export interface AlertSnapshot {
   version: 1;
   capturedAt: number;
+  /** Explicit checks shown as pills above the chart (EQ, IRL sweep, SMT). */
+  validations?: SnapshotValidation[];
   pair: Pair;
   direction: Direction;
-  /** Execution timeframe the candles belong to (where sweep/CISD/FVG/entry fired). */
   timeframe: Timeframe;
-  /** Higher-timeframe context lines (1H / 15m / dealing range) for the header. */
   htfContext: string[];
-  /** 50% EQ premium/discount and SMT checks shown as badges (absent on older snapshots). */
-  validations?: SnapshotValidation[];
   candles: Candle[];
   markers: SnapshotMarker[];
   levels: SnapshotLevel[];
   zones: SnapshotZone[];
   reasons: SnapshotReason[];
-  /** "live": newer 1m candles merged after the alert; "snapshot": frozen at alert time. Absent on stored snapshots. */
+  /** View mode: "live" merges post-alert 1m candles; "snapshot" is the frozen chart at the alert candle. */
   mode?: "live" | "snapshot";
-  /** True while the alert's market is open and live post-alert candles are streaming in. */
+  /** True only when live candles are streaming into this chart right now. */
   isLive?: boolean;
-  /** Unix sec the live view was computed. */
+  /** Unix sec the live chart was last updated. */
   liveUpdatedAt?: number;
-  /** Number of 1m candles printed after the alert candle (all of them, even if the chart caps what it draws). */
+  /** Number of 1m candles printed since the alert candle (before any visual cap). */
   barsAfterAlert?: number;
   /** Time of the alert candle (last stored snapshot candle). */
   alertCandleTime?: number;

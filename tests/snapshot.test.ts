@@ -1,7 +1,7 @@
 import { describe, expect, it } from "vitest";
 import { scanMarket, type PairCandles } from "../src/mmxm/engine";
 import { aggregate, TF_MINUTES } from "../src/mmxm/candles";
-import { buildReplayBooks } from "../src/mmxm/replay";
+import { buildReplayBooks, buildReplaySellBook } from "../src/mmxm/replay";
 import { TIMEFRAMES } from "../src/mmxm/types";
 import { expectValidPlan } from "./invariants";
 import {
@@ -16,7 +16,7 @@ import type { AlertSnapshot, Candle, Direction, Pair, TradePlan } from "../src/m
 
 const now = Date.UTC(2026, 11, 18, 16, 0, 0) / 1000;
 const replay = buildReplayBooks(now);
-const PAIRS: Pair[] = ["EUR/USD", "GBP/USD", "XAU/USD"];
+const PAIRS: Pair[] = ["EUR/USD", "GBP/USD"];
 const books: PairCandles[] = PAIRS.map((pair) => ({
   pair,
   source: "DEMO",
@@ -25,7 +25,12 @@ const books: PairCandles[] = PAIRS.map((pair) => ({
   candles: replay[pair as "EUR/USD"].byTf,
 }));
 const { pairs } = scanMarket(books, now);
-const setups = pairs.filter((p) => p.setup).map((p) => ({ scan: p, plan: p.setup as TradePlan }));
+const sellReplay = buildReplaySellBook("EUR/USD", now);
+const sellScan = scanMarket([{ pair: "EUR/USD", source: "DEMO", sourceLabel: "demo", marketOpen: true, candles: sellReplay.byTf }], now).pairs[0];
+const setups = [
+  ...pairs.filter((p) => p.setup).map((p) => ({ scan: p, plan: p.setup as TradePlan, candles1m: books.find((b) => b.pair === p.pair)!.candles["1m"] })),
+  ...(sellScan.setup ? [{ scan: sellScan, plan: sellScan.setup as TradePlan, candles1m: sellReplay.candles1m }] : []),
+];
 
 describe("alert snapshot on a real replay setup", () => {
   it("replay produces at least one buy and one sell setup with exact trigger details", () => {
@@ -141,8 +146,7 @@ describe("alert snapshot on a real replay setup", () => {
   });
 
   it("annotates the CURRENT-LEG 50% EQ (sweep extreme -> displacement extreme), never on the sweep candle", () => {
-    for (const { plan } of setups) {
-      const candles1m = books.find((b) => b.pair === plan.pair)!.candles["1m"];
+    for (const { plan, candles1m } of setups) {
       const snap = buildAlertSnapshot(plan, candles1m, now)!;
       const t = plan.trigger!;
       const leg = t.leg!;
@@ -187,43 +191,26 @@ describe("alert snapshot on a real replay setup", () => {
     }
   });
 
-  it("puts the EQ marker on the pullback candle that retraces into the current leg's 50% EQ", () => {
+  it("puts the EQ and IRL sweep markers on the validated pullback candle that retraces into the current leg's 50% EQ", () => {
     const eu = books.find((b) => b.pair === "EUR/USD")!;
     const base = pairs.find((p) => p.pair === "EUR/USD")!.setup!;
-    const leg0 = base.trigger!.leg!;
-    expect(leg0.pullbackTime).toBeNull();
-    const m1 = eu.candles["1m"];
-    const lastC = m1[m1.length - 1];
-    // Wick down through the leg's 50% EQ, then close back inside the entry FVG (wicks never mitigate an FVG).
-    const pull = {
-      time: lastC.time + 60,
-      open: lastC.close,
-      high: lastC.close + 0.00002,
-      low: leg0.eq - 0.00001,
-      close: (base.entryLow + base.entryHigh) / 2,
-      volume: 120,
-    };
-    const m1b = [...m1, pull];
-    const byTf = {} as typeof eu.candles;
-    for (const tf of TIMEFRAMES) byTf[tf] = aggregate(m1b, TF_MINUTES[tf]);
-    const nowB = now + 60;
-    const other = books.filter((b) => b.pair !== "EUR/USD");
-    const res = scanMarket([{ ...eu, candles: byTf }, ...other], nowB).pairs.find((p) => p.pair === "EUR/USD")!;
-    const plan = res.setup ?? res.rejected;
-    expect(plan).toBeTruthy();
-    expectValidPlan(plan!);
-    const leg = plan!.trigger!.leg!;
-    expect(leg.eq).toBeCloseTo(leg0.eq, 10);
-    expect(leg.pullbackTime).toBe(pull.time);
-    expect(leg.pullbackTime).not.toBe(plan!.trigger!.sweep.time);
-    const snap = buildAlertSnapshot(plan!, m1b, nowB)!;
-    const marker = snap.markers.find((m) => m.role === "eq")!;
-    expect(marker.time).toBe(pull.time);
-    expect(marker.label).toContain("Current-leg 50% EQ pullback");
-    expect(marker.price).toBe(pull.low);
-    expect(marker.onChart).toBe(true);
-    expect(snap.candles.find((c) => c.time === marker.time)!.low).toBeLessThanOrEqual(leg.eq);
+    expectValidPlan(base);
+    const leg = base.trigger!.leg!;
+    const irl = base.trigger!.irlSweep!;
+    expect(leg.pullbackTime).not.toBeNull();
+    expect(irl).not.toBeNull();
+    expect(base.trigger!.cisd.time).toBeLessThan(irl.time);
+    expect(irl.time).toBeLessThanOrEqual(leg.pullbackTime!);
+    const snap = buildAlertSnapshot(base, eu.candles["1m"], now)!;
+    const eqM = snap.markers.find((m) => m.role === "eq")!;
+    const irlM = snap.markers.find((m) => m.role === "irl_sweep")!;
+    expect(eqM).toBeDefined();
+    expect(irlM).toBeDefined();
+    expect(eqM.time).toBe(leg.pullbackTime);
+    expect(eqM.time).not.toBe(base.trigger!.sweep.time);
+    expect(irlM.time).toBe(irl.time);
     expect(snap.validations!.find((v) => v.key === "eq")!.ok).toBe(true);
+    expect(snap.validations!.find((v) => v.key === "irl_sweep")!.ok).toBe(true);
   });
 
   it("adds an SMT divergence marker only when SMT is evident for the setup", () => {

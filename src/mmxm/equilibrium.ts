@@ -11,9 +11,8 @@ export function currentLegEquilibrium(
   const lastLow = lastSwing(swings, "low");
   if (!lastHigh || !lastLow) return null;
 
-  const bullishLeg = lastLow.index < lastHigh.index;
-  const low = bullishLeg ? lastLow.price : lastLow.price;
-  const high = bullishLeg ? lastHigh.price : lastHigh.price;
+  const low = lastLow.price;
+  const high = lastHigh.price;
   const legStart = Math.min(lastHigh.index, lastLow.index);
   const legEnd = Math.max(lastHigh.index, lastLow.index);
   if (high <= low) return null;
@@ -38,27 +37,29 @@ export function inPremium(price: number, eq: Equilibrium): boolean {
  * pullback candle that retraced into its 50% EQ. Candles are the 1m series up to the alert candle.
  *
  * Walking forward from the sweep, the displacement extreme is the running extreme of the leg. The
- * pullback is the first candle AFTER the CISD candle that trades back to the leg's 50% EQ
- * (BUY: low <= eq, SELL: high >= eq); the leg then ends at the extreme printed before it. When no
- * candle has pulled back yet, the leg runs to the latest extreme and pullbackTime is null.
+ * pullback is the first candle at or after `minPullbackIndex` (default `confirmIndex + 1`) that
+ * trades back to the leg's 50% EQ (BUY: low <= eq, SELL: high >= eq); the leg then ends at the
+ * extreme printed before it. When no candle has pulled back yet, pullbackTime is null.
  */
 export function computeCurrentLeg(
   candles: Candle[],
   direction: Direction,
   sweepIndex: number,
   confirmIndex: number,
+  minPullbackIndex = confirmIndex + 1,
 ): CurrentLeg | null {
   if (sweepIndex < 0 || sweepIndex >= candles.length || confirmIndex < sweepIndex) return null;
   const buy = direction === "buy";
   const sweepC = candles[sweepIndex];
   const last = candles.length - 1;
+  const gateIdx = Math.max(confirmIndex + 1, minPullbackIndex);
   let start = buy ? sweepC.low : sweepC.high;
   let end = buy ? sweepC.high : sweepC.low;
   let peakIdx = sweepIndex;
   let pullbackIdx: number | null = null;
   for (let i = sweepIndex + 1; i <= last; i++) {
     const c = candles[i];
-    if (i > confirmIndex) {
+    if (i >= gateIdx) {
       const eq = (start + end) / 2;
       const touched = buy ? c.low <= eq : c.high >= eq;
       if (touched && peakIdx > sweepIndex) {

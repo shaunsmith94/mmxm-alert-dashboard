@@ -1,7 +1,8 @@
 import { analyzeTimeframe, htfDrawFrom1h, originDol } from "./analyze";
 import { formatPrice } from "./candles";
-import { inDiscount, inPremium } from "./equilibrium";
-import { gapOverlapsZone, priceInGap } from "./fvg";
+import { findPostCisdIrlSweep } from "./cisd";
+import { computeCurrentLeg, inDiscount, inPremium } from "./equilibrium";
+import { priceInGap } from "./fvg";
 import { detectSmt } from "./smt";
 import { sessionAt } from "./sessions";
 import { lastSwing } from "./swings";
@@ -34,15 +35,14 @@ export interface PairCandles {
 }
 
 function gradeSetup(opts: {
-  pair: Pair;
-  hasIfvg: boolean;
+  entryIsIfvg: boolean;
   smt: SmtEvent | null;
   direction: Direction;
   alignedCount: number;
 }): Grade {
   const smtOk = Boolean(opts.smt && opts.smt.direction === opts.direction);
-  if (opts.hasIfvg && (smtOk || opts.alignedCount >= 4)) return "A++";
-  if (opts.hasIfvg || smtOk) return "A+";
+  if (opts.entryIsIfvg && (smtOk || opts.alignedCount >= 4)) return "A++";
+  if (opts.entryIsIfvg || smtOk) return "A+";
   return "A";
 }
 
@@ -50,29 +50,62 @@ function gradeSetup(opts: {
 export const MIN_STOP: Record<Pair, number> = {
   "EUR/USD": 0.0004,
   "GBP/USD": 0.0004,
-  "XAU/USD": 1.5,
-  "BTC/USD": 50,
 };
 
 /**
- * Entry FVG: only a gap formed by the sweep/CISD displacement leg — its first candle is the sweep
- * candle or later (`sweepIndex`). Older gaps from before the sweep are never used.
+ * 4H FVG POI check:
+ * The 1H ERL sweep candle must actually trade into (overlap) an active 4H FVG aligned with the
+ * reversal direction, formed before the sweep, without its candle body closing completely beyond
+ * and invalidating that 4H FVG.
+ */
+export function h1SweepInto4hFvg(
+  h4: TimeframeState,
+  h1SweepCandle: Candle | undefined,
+  direction: Direction,
+): FairValueGap | null {
+  if (!h1SweepCandle) return null;
+  const wanted = direction === "buy" ? "bullish" : "bearish";
+  for (let i = h4.fvgs.length - 1; i >= 0; i--) {
+    const g = h4.fvgs[i];
+    if (g.direction !== wanted) continue;
+    if (g.startTime >= h1SweepCandle.time) continue;
+    const overlaps = h1SweepCandle.low <= g.top && h1SweepCandle.high >= g.bottom;
+    if (!overlaps) continue;
+    const bodyInvalidated =
+      direction === "buy" ? h1SweepCandle.close < g.bottom : h1SweepCandle.close > g.top;
+    if (bodyInvalidated) continue;
+    return g;
+  }
+  return null;
+}
+
+/**
+ * Entry FVG/iFVG: only a gap created by (or inverted by) the displacement directly associated with
+ * the 1m sweep/CISD — never an unrelated gap forming many minutes later.
  */
 function pickEntryGap(
   state: TimeframeState,
   direction: Direction,
   sweepIndex: number,
+  confirmIndex: number,
 ): FairValueGap | null {
   const wanted = direction === "buy" ? "bullish" : "bearish";
   const price = state.lastPrice;
-  const matches = state.fvgs.filter((g) => g.direction === wanted && g.startIndex >= sweepIndex);
+  const maxIdx = confirmIndex + 3;
+  const matches = state.fvgs.filter((g) => {
+    if (g.direction !== wanted) return false;
+    if (g.inverted) {
+      return g.invertedIndex !== null && g.invertedIndex >= sweepIndex && g.invertedIndex <= maxIdx;
+    }
+    return g.startIndex >= sweepIndex && g.startIndex <= maxIdx;
+  });
   if (!matches.length) return null;
   const containing = matches.filter((g) => priceInGap(price, g));
   const pool = containing.length ? containing : matches;
-  // Newest valid (unmitigated) gap from the displacement leg first; then iFVG; then nearest to price.
+  // Prefer iFVG first; then newest gap from the displacement leg; then nearest to price.
   pool.sort((a, b) => {
-    if (a.endIndex !== b.endIndex) return b.endIndex - a.endIndex;
     if (a.inverted !== b.inverted) return a.inverted ? -1 : 1;
+    if (a.endIndex !== b.endIndex) return b.endIndex - a.endIndex;
     const da = Math.abs((a.top + a.bottom) / 2 - price);
     const db = Math.abs((b.top + b.bottom) / 2 - price);
     return da - db;
@@ -108,29 +141,39 @@ function rrRatio(direction: Direction, entry: number, stop: number, target: numb
   return reward / risk;
 }
 
-function activeCisd(
+function candidateCisds(
   state: TimeframeState,
   pair: Pair,
   smt: SmtEvent | null,
-): { cisd: CisdEvent; mode: CisdMode } | null {
+): Array<{ cisd: CisdEvent; mode: CisdMode }> {
+  const out: Array<{ cisd: CisdEvent; mode: CisdMode }> = [];
+  const push = (cisd: CisdEvent | null, mode: CisdMode) => {
+    if (cisd) out.push({ cisd, mode });
+  };
   if (smt && pair === smt.laggingPair) {
-    if (state.earlySmtCisd) return { cisd: state.earlySmtCisd, mode: "early_smt" };
-    if (state.structuralCisd) return { cisd: state.structuralCisd, mode: "structural" };
+    push(state.earlySmtCisd, "early_smt");
+    push(state.structuralCisd, "structural");
+    push(state.cisd, "standard");
+  } else {
+    push(state.cisd, "standard");
+    push(state.earlySmtCisd, "early_smt");
+    push(state.structuralCisd, "structural");
   }
-  if (state.cisd) return { cisd: state.cisd, mode: "standard" };
-  if (state.earlySmtCisd) return { cisd: state.earlySmtCisd, mode: "early_smt" };
-  if (state.structuralCisd) return { cisd: state.structuralCisd, mode: "structural" };
-  return null;
+  return out;
 }
 
-function rebalancedToEq(state1h: TimeframeState, direction: Direction): boolean {
+/**
+ * Strict 1H 50% EQ check: judged on live/current price (never the stale closed 1H bar),
+ * with no 15m-EQ or "any FVG" substitute.
+ */
+function rebalancedTo1hEq(
+  state1h: TimeframeState,
+  livePrice: number,
+  direction: Direction,
+): boolean {
   if (!state1h.equilibrium) return false;
-  const price = state1h.lastPrice;
-  const eq = state1h.equilibrium;
-  const nearEq = Math.abs(price - eq.eq) / Math.max(eq.high - eq.low, 1e-9) <= 0.18;
-  const inFvg = state1h.fvgs.some((g) => priceInGap(price, g) || gapOverlapsZone(g, eq.eq * 0.999, eq.eq * 1.001));
-  if (direction === "buy") return (inDiscount(price, eq) && (nearEq || price <= eq.eq)) || inFvg;
-  return (inPremium(price, eq) && (nearEq || price >= eq.eq)) || inFvg;
+  if (direction === "buy") return inDiscount(livePrice, state1h.equilibrium);
+  return inPremium(livePrice, state1h.equilibrium);
 }
 
 function fiveMinuteRoadblock(
@@ -160,7 +203,7 @@ function fiveMinuteRoadblock(
 function buildPlan(args: {
   pair: Pair;
   direction: Direction;
-  grade: Grade;
+  alignedCount: number;
   cisdMode: CisdMode;
   session: ReturnType<typeof sessionAt>;
   m1: TimeframeState;
@@ -175,20 +218,27 @@ function buildPlan(args: {
   smt: SmtEvent | null;
 }): TradePlan | null {
   const sweepIndex = args.cisd.sweepIndex;
-  const gap = pickEntryGap(args.m1, args.direction, sweepIndex);
+  const cisd = args.cisd;
+  // Never allow same-bar sweep + CISD.
+  if (cisd.confirmIndex <= sweepIndex) return null;
+
+  const gap = pickEntryGap(args.m1, args.direction, sweepIndex, cisd.confirmIndex);
   if (!gap) return null;
-  const eq = args.h1.equilibrium ?? args.m15.equilibrium;
-  const dealingPrice = args.h1.lastPrice || args.m15.lastPrice || args.m1.lastPrice;
-  if (eq) {
-    if (args.direction === "buy" && !inDiscount(dealingPrice, eq)) return null;
-    if (args.direction === "sell" && !inPremium(dealingPrice, eq)) return null;
-  }
+
+  const eq = args.h1.equilibrium;
+  const livePrice = args.m1.lastPrice;
+  if (!eq) return null;
+  if (args.direction === "buy" && !inDiscount(livePrice, eq)) return null;
+  if (args.direction === "sell" && !inPremium(livePrice, eq)) return null;
 
   const buy = args.direction === "buy";
   const entryLow = gap.bottom;
   const entryHigh = gap.top;
   const entry = (gap.bottom + gap.top) / 2;
-  const cisd = args.cisd;
+  // Entry price itself must also sit in 1H discount (BUY) or 1H premium (SELL).
+  if (buy && !inDiscount(entry, eq)) return null;
+  if (!buy && !inPremium(entry, eq)) return null;
+
   const protectedSwing =
     cisd.protectedSwing ??
     (buy
@@ -202,7 +252,31 @@ function buildPlan(args: {
   const sweepExtreme = buy
     ? Math.min(protectedSwing, ...leg1m.map((c) => c.low))
     : Math.max(protectedSwing, ...leg1m.map((c) => c.high));
-  const buffer = Math.abs(entry) * (args.pair === "BTC/USD" ? 0.0004 : args.pair === "XAU/USD" ? 0.0003 : 0.00008);
+
+  // Strict chronological sequence required by Shaun:
+  // 1) CISD occurs first (confirmIndex > sweepIndex)
+  // 2) After CISD, price sweeps internal range liquidity (IRL) without breaking sweepExtreme
+  // 3) Price rebalances back to current-leg 50% EQ at or after the IRL sweep
+  const irlSweep = findPostCisdIrlSweep(
+    args.m1Candles,
+    args.m1.swings,
+    args.direction,
+    sweepIndex,
+    cisd.confirmIndex,
+    sweepExtreme,
+  );
+  if (!irlSweep) return null;
+
+  const currentLeg = computeCurrentLeg(
+    args.m1Candles,
+    args.direction,
+    sweepIndex,
+    cisd.confirmIndex,
+    irlSweep.index,
+  );
+  if (!currentLeg || currentLeg.pullbackTime === null) return null;
+
+  const buffer = Math.abs(entry) * 0.00008;
   const stop = buy ? sweepExtreme - buffer : sweepExtreme + buffer;
   if (buy && !(stop < entryLow)) return null;
   if (!buy && !(stop > entryHigh)) return null;
@@ -230,6 +304,20 @@ function buildPlan(args: {
     ? null
     : `Nearest internal liquidity is ${rr.toFixed(2)}R — minimum 1:2 RR required`;
 
+  // Honest grading & notes: only badge "1m iFVG" and boost grade when the actual entry gap is inverted.
+  const entryIsIfvg = gap.inverted;
+  const grade = gradeSetup({
+    entryIsIfvg,
+    smt: args.smt,
+    direction: args.direction,
+    alignedCount: args.alignedCount,
+  });
+  const notes = [
+    ...args.notes,
+    "CISD → IRL sweep → 50% EQ",
+    entryIsIfvg ? "1m iFVG" : "1m FVG",
+  ];
+
   const id = [
     args.pair,
     args.direction,
@@ -248,19 +336,21 @@ function buildPlan(args: {
     m1: args.m1,
     h1: args.h1,
     h1Candles: args.h1Candles,
-    dealingPrice,
+    dealingPrice: livePrice,
     protectedSwing,
     m15Note: args.m15Note,
     eq,
-    eqSource: args.h1.equilibrium ? "1H" : args.m15.equilibrium ? "15m" : null,
+    eqSource: "1H",
     smt: args.smt,
+    irlSweep,
+    leg: currentLeg,
   });
 
   return {
     id,
     pair: args.pair,
     direction: args.direction,
-    grade: args.grade,
+    grade,
     cisdMode: args.cisdMode,
     session: args.session,
     entryLow,
@@ -273,7 +363,7 @@ function buildPlan(args: {
     rrOk,
     rejectedReason,
     triggerTime: args.triggerTime,
-    notes: args.notes,
+    notes,
     ...(trigger ? { trigger } : {}),
   };
 }
@@ -296,9 +386,10 @@ export function scanPair(
     TIMEFRAMES.map((tf) => [tf, timeframes[tf].alignment]),
   ) as Record<Timeframe, Alignment>;
 
-  const h4HasFvg = h4.fvgs.length > 0;
   const h1SweepCisd = Boolean(h1.cisd);
-  const chop = h1.chop || (!h1SweepCisd && h1.alignment === "chop");
+  const h1SweepCandle = h1.cisd ? data.candles["1H"][h1.cisd.sweepIndex] : undefined;
+  const h4Poi = draw ? h1SweepInto4hFvg(h4, h1SweepCandle, draw) : null;
+  const chop = h1.chop || m15.chop || (!h1SweepCisd && h1.alignment === "chop");
   const stayOut = chop || !h1SweepCisd;
 
   const session = sessionAt(m1.lastTime || nowSec);
@@ -311,79 +402,90 @@ export function scanPair(
 
   if (!stayOut && draw) {
     const clean15Soup = Boolean(m15.turtleSoup && m15.turtleSoup.direction === draw);
+    // Strict 15m confirmation: require aligned 15m CISD/SMT-CISD or clean 15m Turtle Soup (NO 5m-only shortcut).
     const m15Aligned =
       m15.cisd?.direction === draw ||
       clean15Soup ||
-      m5.cisd?.direction === draw ||
-      Boolean(smt && smt.direction === draw && (m15.earlySmtCisd || m15.structuralCisd || m5.earlySmtCisd || m5.structuralCisd));
+      Boolean(
+        smt &&
+          smt.direction === draw &&
+          (m15.earlySmtCisd?.direction === draw || m15.structuralCisd?.direction === draw),
+      );
+
     const rb = fiveMinuteRoadblock(m5, draw, clean15Soup);
     roadblock = rb.roadblock;
     roadblockReason = rb.reason;
 
-    const rebalanced = rebalancedToEq(h1, draw) || rebalancedToEq(m15, draw);
-    const m1Trigger = activeCisd(m1, data.pair, smt);
-    const m1Soup = m1.turtleSoup?.direction === draw;
+    if (!h4Poi) {
+      roadblockReason = "Waiting for 1H ERL sweep into active 4H FVG POI";
+    } else if (!m15Aligned) {
+      roadblockReason = "Waiting for 15m aligned model or 15m Turtle Soup";
+    }
+
+    const rebalanced = rebalancedTo1hEq(h1, price, draw);
+    const m1Candidates = candidateCisds(m1, data.pair, smt).filter((c) => c.cisd.direction === draw);
     const alignedCount = TIMEFRAMES.filter((tf) => timeframes[tf].alignment === draw).length;
     const preferLagging = Boolean(smt && data.pair === smt.laggingPair);
     const notes: string[] = [];
-    if (h4HasFvg) notes.push("4H FVG context");
-    if (h1.cisd) notes.push("1H sweep + CISD");
-    if (rebalanced) notes.push("1H rebalance to EQ/FVG");
+    if (h4Poi) notes.push("4H FVG POI");
+    if (h1.cisd) notes.push("1H ERL sweep + CISD");
+    if (rebalanced) notes.push("1H 50% EQ rebalance");
     if (clean15Soup) notes.push("15m Turtle Soup");
     if (m15.cisd?.direction === draw) notes.push("15m aligned CISD");
     if (preferLagging) notes.push("Lagging SMT pair");
-    if (m1.fvgs.some((g) => g.inverted)) notes.push("1m iFVG");
 
     const m15Parts: string[] = [];
     if (clean15Soup) m15Parts.push("clean 15m Turtle Soup");
     if (m15.cisd?.direction === draw) m15Parts.push("15m CISD aligned");
-    if (m5.cisd?.direction === draw) m15Parts.push("5m CISD aligned");
-    if (smt && smt.direction === draw && (m15.earlySmtCisd || m15.structuralCisd || m5.earlySmtCisd || m5.structuralCisd)) {
-      m15Parts.push("SMT divergence CISD");
+    if (
+      smt &&
+      smt.direction === draw &&
+      (m15.earlySmtCisd?.direction === draw || m15.structuralCisd?.direction === draw)
+    ) {
+      m15Parts.push("15m SMT divergence CISD");
     }
     m15Parts.push(rb.reason);
 
-    const minAlign = alignment["1H"] === draw && (alignment["15m"] === draw || alignment["5m"] === draw || clean15Soup);
+    const minAlign = alignment["1H"] === draw && (alignment["15m"] === draw || clean15Soup);
     if (
+      h4Poi &&
       rebalanced &&
       m15Aligned &&
       minAlign &&
       roadblock !== "blocked" &&
-      m1Trigger &&
-      m1Trigger.cisd.direction === draw &&
-      (m1Soup || m1.cisd || m1Trigger)
+      m1Candidates.length > 0
     ) {
-      const hasIfvg = m1.fvgs.some((g) => g.inverted && g.direction === (draw === "buy" ? "bullish" : "bearish"));
-      const plan = buildPlan({
-        pair: data.pair,
-        direction: draw,
-        grade: gradeSetup({
+      for (const m1Trigger of m1Candidates) {
+        const plan = buildPlan({
           pair: data.pair,
-          hasIfvg,
-          smt: data.pair === "EUR/USD" || data.pair === "GBP/USD" ? smt : null,
           direction: draw,
           alignedCount,
-        }),
-        cisdMode: m1Trigger.mode,
-        session,
-        m1,
-        m15,
-        h1,
-        triggerTime: m1Trigger.cisd.confirmTime,
-        notes,
-        cisd: m1Trigger.cisd,
-        m1Candles: data.candles["1m"],
-        h1Candles: data.candles["1H"],
-        smt: data.pair === "EUR/USD" || data.pair === "GBP/USD" ? smt : null,
-        m15Note: m15Parts.length ? "15m/5m confirmation: " + m15Parts.join(", ") : null,
-      });
-      if (plan) {
-        if (plan.rrOk) setup = plan;
-        else rejected = plan;
+          cisdMode: m1Trigger.mode,
+          session,
+          m1,
+          m15,
+          h1,
+          triggerTime: m1Trigger.cisd.confirmTime,
+          notes,
+          cisd: m1Trigger.cisd,
+          m1Candles: data.candles["1m"],
+          h1Candles: data.candles["1H"],
+          smt,
+          m15Note: m15Parts.length ? "15m confirmation: " + m15Parts.join(", ") : null,
+        });
+        if (plan) {
+          if (plan.rrOk) {
+            setup = plan;
+            break;
+          }
+          if (!rejected) rejected = plan;
+        }
       }
     }
   } else if (stayOut) {
-    roadblockReason = "Stay Out / Chop — no clean 1H sweep and CISD";
+    roadblockReason = chop
+      ? "Stay Out / Chop — choppy recent price action"
+      : "Stay Out — no active 1H ERL sweep and CISD";
   }
 
   return {
@@ -425,10 +527,13 @@ export function scanMarket(
     const s15 = s5 ? null : detectSmt(eu.candles["15m"], gu.candles["15m"], eu15, gu15);
     smt = s5 ? { ...s5, timeframe: "5m" } : s15 ? { ...s15, timeframe: "15m" } : null;
   }
-  const pairs = books.filter((book) => !only || book.pair === only).map((book) => {
-    const pairSmt = book.pair === "EUR/USD" || book.pair === "GBP/USD" ? smt : smt;
-    return scanPair(book, book.pair === "XAU/USD" || book.pair === "BTC/USD" ? null : pairSmt, nowSec);
-  });
+  const pairs = books
+    .filter((book) => !only || book.pair === only)
+    .map((book) => scanPair(book, smt, nowSec));
+  // Prioritize lagging SMT pair first when both pairs are returned.
+  if (smt && pairs.length > 1) {
+    pairs.sort((a, b) => Number(b.preferLagging) - Number(a.preferLagging));
+  }
   return { pairs, smt };
 }
 
@@ -449,6 +554,11 @@ export function formatPlan(plan: TradePlan): string {
     `Partial TP: ${formatPrice(plan.pair, plan.partial)}`,
     `DOL Runner: ${formatPrice(plan.pair, plan.dol)}`,
     `RR: 1:${plan.rr.toFixed(2)}`,
+    ...(plan.trigger?.irlSweep
+      ? [
+          `Sequence: CISD → IRL sweep (${formatPrice(plan.pair, plan.trigger.irlSweep.level)}) → 50% EQ`,
+        ]
+      : []),
     ...(plan.trigger?.leg
       ? [
           `Current-leg 50% EQ: ${formatPrice(plan.pair, plan.trigger.leg.eq)} (leg ${formatPrice(plan.pair, plan.trigger.leg.low)} → ${formatPrice(plan.pair, plan.trigger.leg.high)}${plan.trigger.leg.pullbackTime !== null ? ", pullback validated" : ", awaiting pullback"})`,

@@ -1,5 +1,8 @@
-import { lastSwing, sweptHigh, sweptLow } from "./swings";
+import { sweptHigh, sweptLow } from "./swings";
 import type { Candle, Pair, SmtEvent, Swing } from "./types";
+
+const SMT_MAX_AGE_BARS = 12;
+const SMT_SWING_LOOKBACK_BARS = 36;
 
 function alignByTime(a: Candle[], b: Candle[]): Array<{ a: Candle; b: Candle; time: number }> {
   const map = new Map(b.map((c) => [c.time, c]));
@@ -11,16 +14,43 @@ function alignByTime(a: Candle[], b: Candle[]): Array<{ a: Candle; b: Candle; ti
   return out;
 }
 
-function referenceSwing(swings: Swing[], kind: "high" | "low"): Swing | null {
-  const latest = lastSwing(swings, kind);
-  if (!latest) return null;
-  const prior = lastSwing(swings, kind, undefined, latest.index);
-  return prior ?? latest;
+/**
+ * Find recent matched pairs of swings (one on EU, one on GU) of the same kind whose
+ * timestamps align within `maxDeltaSec`, newest first.
+ */
+function matchedSwingPairs(
+  euSwings: Swing[],
+  guSwings: Swing[],
+  kind: "high" | "low",
+  minTime: number,
+  maxTime: number,
+  maxDeltaSec: number,
+): Array<{ eu: Swing; gu: Swing }> {
+  const euList = euSwings.filter((s) => s.kind === kind && s.time >= minTime && s.time < maxTime);
+  const guList = guSwings.filter((s) => s.kind === kind && s.time >= minTime && s.time < maxTime);
+  const pairs: Array<{ eu: Swing; gu: Swing }> = [];
+  for (let i = euList.length - 1; i >= 0; i--) {
+    const e = euList[i];
+    let best: Swing | null = null;
+    let bestDiff = Number.POSITIVE_INFINITY;
+    for (let j = guList.length - 1; j >= 0; j--) {
+      const g = guList[j];
+      const diff = Math.abs(e.time - g.time);
+      if (diff <= maxDeltaSec && diff < bestDiff) {
+        best = g;
+        bestDiff = diff;
+      }
+    }
+    if (best) pairs.push({ eu: e, gu: best });
+  }
+  return pairs;
 }
 
 /**
- * SMT: one correlated pair sweeps a high/low while the other fails to sweep it.
- * Lagging pair holds directional order flow and is preferred.
+ * Tightened EU <-> GU SMT divergence:
+ * Compares matched recent swings across the FULL post-swing window (not a single bar).
+ * Valid ONLY if one pair swept its swing while the other pair NEVER swept its corresponding
+ * swing up to the latest bar, and the sweep occurred within the last 12 bars.
  */
 export function detectSmt(
   eu: Candle[],
@@ -30,88 +60,68 @@ export function detectSmt(
 ): SmtEvent | null {
   const synced = alignByTime(eu, gu);
   if (synced.length < 8) return null;
-  const lookback = Math.min(36, synced.length);
-  const window = synced.slice(-lookback);
+  const lastIdx = synced.length - 1;
+  const lastTime = synced[lastIdx].time;
+  const minSwingTime = synced[Math.max(0, lastIdx - SMT_SWING_LOOKBACK_BARS)].time;
+  const barSec = Math.max(60, synced[lastIdx].time - synced[lastIdx - 1].time);
+  const maxSwingDelta = barSec * 4;
 
-  const euHigh = referenceSwing(euSwings, "high");
-  const guHigh = referenceSwing(guSwings, "high");
-  const euLow = referenceSwing(euSwings, "low");
-  const guLow = referenceSwing(guSwings, "low");
+  let latest: { event: SmtEvent; rowIdx: number } | null = null;
 
-  let latest: SmtEvent | null = null;
-
-  if (euHigh && guHigh) {
-    for (const row of window) {
-      const euSweep = sweptHigh(row.a, euHigh.price) && row.a.time >= euHigh.time;
-      const guSweep = sweptHigh(row.b, guHigh.price) && row.b.time >= guHigh.time;
-      if (euSweep && !guSweep) {
-        latest = {
-          direction: "sell",
-          time: row.time,
-          sweepingPair: "EUR/USD",
-          laggingPair: "GBP/USD",
-          level: guHigh.price,
-          kind: "high",
-        };
-      } else if (guSweep && !euSweep) {
-        latest = {
-          direction: "sell",
-          time: row.time,
-          sweepingPair: "GBP/USD",
-          laggingPair: "EUR/USD",
-          level: euHigh.price,
-          kind: "high",
-        };
+  const evaluateKind = (kind: "high" | "low") => {
+    const pairs = matchedSwingPairs(euSwings, guSwings, kind, minSwingTime, lastTime, maxSwingDelta);
+    for (const pair of pairs) {
+      const afterTime = Math.max(pair.eu.time, pair.gu.time);
+      let euSweepIdx = -1;
+      let guSweepIdx = -1;
+      for (let i = 0; i < synced.length; i++) {
+        const row = synced[i];
+        if (row.time <= afterTime) continue;
+        if (kind === "high") {
+          if (sweptHigh(row.a, pair.eu.price)) euSweepIdx = i;
+          if (sweptHigh(row.b, pair.gu.price)) guSweepIdx = i;
+        } else {
+          if (sweptLow(row.a, pair.eu.price)) euSweepIdx = i;
+          if (sweptLow(row.b, pair.gu.price)) guSweepIdx = i;
+        }
       }
-    }
-  }
+      // Both swept (even on different bars) -> NOT SMT. Neither swept -> keep checking prior matched swing.
+      if ((euSweepIdx >= 0) === (guSweepIdx >= 0)) continue;
 
-  if (euLow && guLow) {
-    for (const row of window) {
-      const euSweep = sweptLow(row.a, euLow.price) && row.a.time >= euLow.time;
-      const guSweep = sweptLow(row.b, guLow.price) && row.b.time >= guLow.time;
-      if (euSweep && !guSweep) {
-        const event: SmtEvent = {
-          direction: "buy",
-          time: row.time,
-          sweepingPair: "EUR/USD",
-          laggingPair: "GBP/USD",
-          level: guLow.price,
-          kind: "low",
-        };
-        if (!latest || event.time >= latest.time) latest = event;
-      } else if (guSweep && !euSweep) {
-        const event: SmtEvent = {
-          direction: "buy",
-          time: row.time,
-          sweepingPair: "GBP/USD",
-          laggingPair: "EUR/USD",
-          level: euLow.price,
-          kind: "low",
-        };
-        if (!latest || event.time >= latest.time) latest = event;
+      const euSwept = euSweepIdx >= 0;
+      const sweepIdx = euSwept ? euSweepIdx : guSweepIdx;
+      // Expire stale SMTs.
+      if (lastIdx - sweepIdx > SMT_MAX_AGE_BARS) continue;
+
+      const row = synced[sweepIdx];
+      const sweepC = euSwept ? row.a : row.b;
+      const lagC = euSwept ? row.b : row.a;
+      const high = kind === "high";
+      const event: SmtEvent = {
+        direction: high ? "sell" : "buy",
+        time: row.time,
+        sweepingPair: euSwept ? "EUR/USD" : "GBP/USD",
+        laggingPair: euSwept ? "GBP/USD" : "EUR/USD",
+        level: euSwept ? pair.gu.price : pair.eu.price,
+        kind,
+        sweptLevel: euSwept ? pair.eu.price : pair.gu.price,
+        sweepExtreme: high ? sweepC.high : sweepC.low,
+        laggingExtreme: high ? lagC.high : lagC.low,
+      };
+      if (!latest || sweepIdx >= latest.rowIdx) {
+        latest = { event, rowIdx: sweepIdx };
       }
+      break;
     }
-  }
+  };
 
-  if (latest) {
-    const row = window.find((r) => r.time === latest!.time);
-    if (row) {
-      const euSweeps = latest.sweepingPair === "EUR/USD";
-      const sweepC = euSweeps ? row.a : row.b;
-      const lagC = euSweeps ? row.b : row.a;
-      const high = latest.kind === "high";
-      const swing = high ? (euSweeps ? euHigh : guHigh) : euSweeps ? euLow : guLow;
-      latest.sweptLevel = swing?.price;
-      latest.sweepExtreme = high ? sweepC.high : sweepC.low;
-      latest.laggingExtreme = high ? lagC.high : lagC.low;
-    }
-  }
-  return latest;
+  evaluateKind("high");
+  evaluateKind("low");
+
+  return latest ? (latest as { event: SmtEvent; rowIdx: number }).event : null;
 }
 
-export function smtIndexForPair(candles: Candle[], smt: SmtEvent, pair: Pair): number {
-  if (pair !== "EUR/USD" && pair !== "GBP/USD") return -1;
+export function smtIndexForPair(candles: Candle[], smt: SmtEvent, _pair: Pair): number {
   let idx = candles.findIndex((c) => c.time === smt.time);
   if (idx >= 0) return idx;
   for (let i = candles.length - 1; i >= 0; i--) {

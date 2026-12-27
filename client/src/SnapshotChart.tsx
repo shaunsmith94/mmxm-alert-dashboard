@@ -25,6 +25,7 @@ export const ROLE_COLOR: Record<MarkerRole, string> = {
   eq: "#e879f9",
   delivery_series: "#ff9f43",
   cisd: "#4da3ff",
+  irl_sweep: "#fb923c",
   displacement: "#a78bfa",
   fvg_inversion: "#f9a8d4",
   entry: "#e8eef6",

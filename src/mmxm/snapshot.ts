@@ -9,6 +9,7 @@ import type {
   Direction,
   Equilibrium,
   FairValueGap,
+  IrlSweepEvent,
   Pair,
   SnapshotLevel,
   SnapshotMarker,
@@ -76,6 +77,8 @@ export function buildTrigger(args: {
   eq: Equilibrium | null;
   eqSource: "1H" | "15m" | null;
   smt: SmtEvent | null;
+  irlSweep?: IrlSweepEvent | null;
+  leg?: CurrentLeg | null;
 }): TradeTrigger | null {
   const { direction, cisd, gap, m1Candles: c, m1, h1, h1Candles, eq } = args;
   const sweepC = c[cisd.sweepIndex];
@@ -143,7 +146,7 @@ export function buildTrigger(args: {
 
   const h1c = h1.cisd;
   const h1Sweep = h1c ? h1Candles[h1c.sweepIndex] : undefined;
-  const leg = computeCurrentLeg(c, direction, cisd.sweepIndex, cisd.confirmIndex);
+  const leg = args.leg ?? computeCurrentLeg(c, direction, cisd.sweepIndex, cisd.confirmIndex, args.irlSweep?.index);
   return {
     timeframe: "1m",
     sweep: {
@@ -155,6 +158,14 @@ export function buildTrigger(args: {
     },
     deliverySeries,
     cisd: { time: confirmC.time, close: confirmC.close, level: cisd.level, mode: cisd.mode },
+    irlSweep: args.irlSweep
+      ? {
+          time: args.irlSweep.time,
+          price: args.irlSweep.price,
+          level: args.irlSweep.level,
+          swingTime: args.irlSweep.swingTime,
+        }
+      : null,
     protectedSwing: args.protectedSwing,
     smt,
     leg,
@@ -306,6 +317,12 @@ export function buildReasons(plan: TradePlan): SnapshotReason[] {
           : "") +
         `, confirming the shift in delivery (close ${f(t.cisd.close)}).`,
     });
+    if (t.irlSweep && t.leg?.pullbackTime) {
+      reasons.push({
+        title: "Sequence: CISD → IRL sweep → 50% EQ",
+        detail: `Confirmed in strict order: CISD at ${londonStamp(t.cisd.time)} → post-CISD internal liquidity sweep of ${f(t.irlSweep.level)} at ${londonStamp(t.irlSweep.time)} → 50% EQ rebalance at ${londonStamp(t.leg.pullbackTime)}.`,
+      });
+    }
     reasons.push({
       title: "Entry zone (1m FVG)",
       detail:
@@ -346,7 +363,7 @@ function placeMarkers(markers: SnapshotMarker[], indexOf: (t: number) => number 
     const idx = indexOf(m.time);
     if (idx === null) continue;
     let pos = m.position;
-    const clash = (p: "above" | "below") => placed.some((q) => q.pos === p && Math.abs(q.idx - idx) < 10);
+    const clash = (p: "above" | "below") => placed.some((q) => q.pos === p && q.idx !== idx && Math.abs(q.idx - idx) < 10);
     if (clash(pos) && !clash(pos === "above" ? "below" : "above")) pos = pos === "above" ? "below" : "above";
     m.position = pos;
     placed.push({ idx, pos });
@@ -386,6 +403,7 @@ export function buildAlertSnapshot(
     t.smt?.candleTime ?? t.sweep.time,
     t.sweep.time,
     t.cisd.time,
+    ...(t.irlSweep ? [t.irlSweep.time] : []),
     t.fvg.startTime,
     t.fvg.middleTime,
     t.fvg.endTime,
@@ -444,6 +462,16 @@ export function buildAlertSnapshot(
     price: t.cisd.close,
     position: buy ? "above" : "below",
   });
+  if (t.irlSweep) {
+    add({
+      role: "irl_sweep",
+      label: "Post-CISD IRL sweep",
+      detail: `After CISD, wick ${buy ? "low" : "high"} ${f(t.irlSweep.price)} swept internal ${buy ? "low" : "high"} ${f(t.irlSweep.level)} before 50% EQ rebalance`,
+      time: t.irlSweep.time,
+      price: t.irlSweep.price,
+      position: buy ? "below" : "above",
+    });
+  }
   add({
     role: "displacement",
     label: "FVG displacement candle",
@@ -526,6 +554,15 @@ export function buildAlertSnapshot(
   if (h.m15Note) htfContext.push(h.m15Note);
 
   const validations: SnapshotValidation[] = [];
+  if (t.irlSweep && leg && leg.pullbackTime !== null) {
+    const ordered = t.cisd.time < t.irlSweep.time && t.irlSweep.time <= leg.pullbackTime;
+    validations.push({
+      key: "irl_sweep",
+      ok: ordered,
+      label: ordered ? "CISD → IRL sweep → 50% EQ ✓" : "Sequence order incomplete",
+      detail: `CISD (${londonClock(t.cisd.time)}) → post-CISD IRL sweep at ${f(t.irlSweep.level)} (${londonClock(t.irlSweep.time)}) → 50% EQ rebalance (${londonClock(leg.pullbackTime)}).`,
+    });
+  }
   const evl = legEqValidation(plan);
   if (evl) validations.push({ key: "eq", ok: evl.ok, label: evl.label, detail: evl.detail });
   const htfEv = eqValidation(plan);
