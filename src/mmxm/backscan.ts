@@ -1,6 +1,8 @@
 import { analyzeTimeframe } from "./analyze";
 import { TF_MINUTES } from "./candles";
-import { h1SweepInto4hFvg, scanMarket, type PairCandles } from "./engine";
+import { findPostCisdIrlSweep } from "./cisd";
+import { computeCurrentLeg } from "./equilibrium";
+import { h1SweepInto4hFvg, MIN_STOP, scanMarket, type PairCandles } from "./engine";
 import { isFxWeekend } from "./sessions";
 import { buildAlertSnapshot } from "./snapshot";
 import type { AlertSnapshot, Candle, Grade, Pair, Timeframe, TradePlan } from "./types";
@@ -214,6 +216,11 @@ export interface GateStats {
   m15Aligned: number;
   m5Clear: number;
   m1Cisd: number;
+  stackReady: number;
+  hasGap: number;
+  hasIrlSweep: number;
+  hasEqPullback: number;
+  stopOk: number;
   rrRejected: number;
   validSetups: number;
 }
@@ -299,6 +306,11 @@ function emptyGateStats(): GateStats {
     m15Aligned: 0,
     m5Clear: 0,
     m1Cisd: 0,
+    stackReady: 0,
+    hasGap: 0,
+    hasIrlSweep: 0,
+    hasEqPullback: 0,
+    stopOk: 0,
     rrRejected: 0,
     validSetups: 0,
   };
@@ -402,8 +414,42 @@ export function backscanWindow(
       }
       if (draw && (m15.cisd?.direction === draw || m15.turtleSoup?.direction === draw)) g.m15Aligned++;
       if (scan.roadblock !== "blocked") g.m5Clear++;
-      if (draw && (m1.cisd?.direction === draw || m1.earlySmtCisd?.direction === draw || m1.structuralCisd?.direction === draw)) {
-        g.m1Cisd++;
+      const h1EqOk = Boolean(draw && h1.equilibrium && (draw === "buy" ? scan.price <= h1.equilibrium.eq : scan.price >= h1.equilibrium.eq));
+      const clean15Soup = Boolean(draw && m15.turtleSoup && m15.turtleSoup.direction === draw);
+      const m15Ok = Boolean(draw && (m15.cisd?.direction === draw || clean15Soup) && (m15.alignment === draw || clean15Soup));
+      const m1Cands = draw
+        ? [m1.cisd, m1.earlySmtCisd, m1.structuralCisd].filter((c): c is NonNullable<typeof c> => Boolean(c && c.direction === draw))
+        : [];
+      if (m1Cands.length > 0) g.m1Cisd++;
+      if (draw && !scan.stayOut && h1EqOk && m15Ok && scan.roadblock !== "blocked" && m1Cands.length > 0) {
+        g.stackReady++;
+        const m1Bars = sliceBooksAt(books, t).find((b) => b.pair === scan.pair)?.candles["1m"] ?? [];
+        let gotGap = false, gotIrl = false, gotPb = false, gotStop = false;
+        for (const c of m1Cands) {
+          if (c.confirmIndex <= c.sweepIndex) continue;
+          const wanted = draw === "buy" ? "bullish" : "bearish";
+          const maxIdx = c.confirmIndex + 3;
+          const gap = m1.fvgs.find((f) => f.direction === wanted && (f.inverted ? f.invertedIndex !== null && f.invertedIndex >= c.sweepIndex && f.invertedIndex <= maxIdx : f.startIndex >= c.sweepIndex && f.startIndex <= maxIdx));
+          if (!gap) continue;
+          gotGap = true;
+          const leg = m1Bars.slice(c.sweepIndex, c.confirmIndex + 1);
+          if (!leg.length) continue;
+          const buy = draw === "buy";
+          const sweepExtreme = buy ? Math.min(c.protectedSwing, ...leg.map((x) => x.low)) : Math.max(c.protectedSwing, ...leg.map((x) => x.high));
+          const irl = findPostCisdIrlSweep(m1Bars, m1.swings, draw, c.sweepIndex, c.confirmIndex, sweepExtreme);
+          if (!irl) continue;
+          gotIrl = true;
+          const curLeg = computeCurrentLeg(m1Bars, draw, c.sweepIndex, c.confirmIndex, irl.index);
+          if (!curLeg || curLeg.pullbackTime === null) continue;
+          gotPb = true;
+          const entry = (gap.bottom + gap.top) / 2;
+          const stop = buy ? sweepExtreme - Math.abs(entry) * 0.00008 : sweepExtreme + Math.abs(entry) * 0.00008;
+          if (Math.abs(entry - stop) >= MIN_STOP[scan.pair] && (buy ? stop < gap.bottom : stop > gap.top)) gotStop = true;
+        }
+        if (gotGap) g.hasGap++;
+        if (gotIrl) g.hasIrlSweep++;
+        if (gotPb) g.hasEqPullback++;
+        if (gotStop) g.stopOk++;
       }
       if (scan.rejected) g.rrRejected++;
       if (scan.setup && scan.setup.rrOk && grades.includes(scan.setup.grade)) {
