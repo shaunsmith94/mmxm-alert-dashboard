@@ -1,11 +1,11 @@
 import fs from "node:fs";
 import path from "node:path";
-import { formatPlan, scanMarket, type PairCandles } from "../src/mmxm/engine";
+import { formatHeadsUp, formatPlan, scanMarket, type PairCandles } from "../src/mmxm/engine";
 import { sanitizeCandles } from "../src/mmxm/candles";
 import { buildAlertSnapshot, mergeLiveCandlesIntoSnapshot } from "../src/mmxm/snapshot";
 import { formatLondon, sessionAt } from "../src/mmxm/sessions";
 import { PAIRS } from "../src/mmxm/types";
-import type { AlertRecord, AlertSnapshot, Candle, ChartPayload, DashboardState, Grade, Pair, Timeframe, TradePlan } from "../src/mmxm/types";
+import type { AlertRecord, AlertSnapshot, Candle, ChartPayload, DashboardState, Direction, Grade, HeadsUp, Pair, Timeframe, TradePlan } from "../src/mmxm/types";
 import { extendOandaHistory1m, loadBooks, loadOandaHistoryBooks, oandaConfigured, telegramConfigured } from "./feeds";
 import { findLatestHistoricalSetup, type HistoricalSetup } from "../src/mmxm/backscan";
 import { buildReplayBooks } from "../src/mmxm/replay";
@@ -91,6 +91,87 @@ export function shouldEmitAlert(
   return { ok: true };
 }
 
+const HEADSUP_FILE = path.join(DATA_DIR, "headsup.json");
+
+/** A heads-up that was already sent. Stored separately from real alerts so it can never act as a trade. */
+export interface HeadsUpRecord {
+  id: string;
+  key: string;
+  moveKey: string;
+  createdAt: number;
+  pair: Pair;
+  direction: Direction;
+  irlSweepTime: number;
+  telegram: "sent" | "skipped" | "failed";
+  message: string;
+}
+
+/** Stable key for one armed move: pair + direction + 1H sweep/CISD anchors + the IRL sweep. */
+export function headsUpKey(h: HeadsUp): string {
+  return `${h.pair}|${h.direction}|${h.h1SweepTime ?? "none"}|${h.h1CisdTime ?? "none"}|${h.irlSweepTime}`;
+}
+
+export function headsUpMoveKey(h: HeadsUp): string {
+  return `${h.pair}|${h.direction}|${h.h1SweepTime ?? "none"}|${h.h1CisdTime ?? "none"}`;
+}
+
+/**
+ * Heads-up gate. Sends at most once per armed move:
+ * - never twice for the same pair + direction + 1H move + IRL sweep
+ * - never twice for the same 1H move (even if a later IRL sweep prints)
+ * - 45-minute cooldown per pair + direction between heads-ups
+ * - never when a full 1m setup is present on this scan (the trade alert goes out instead)
+ * - never while an earlier real trade on the same pair + direction is still unresolved
+ * - never after the real trade alert for the same 1H move has already gone out
+ * Heads-up records are NOT consulted by shouldEmitAlert, so a heads-up never blocks the real entry alert.
+ */
+export function shouldEmitHeadsUp(
+  h: HeadsUp,
+  priorHeadsUps: readonly HeadsUpRecord[],
+  realAlerts: AlertRecord[],
+  nowSec: number,
+  candles1m: readonly Candle[],
+  fullSetupOnScan: TradePlan | null,
+): { ok: boolean; reason?: "full_setup" | "already_sent" | "same_move" | "cooldown" | "active_setup" | "entry_already_alerted" } {
+  if (fullSetupOnScan?.rrOk) return { ok: false, reason: "full_setup" };
+  const key = headsUpKey(h);
+  const mk = headsUpMoveKey(h);
+  if (priorHeadsUps.some((r) => r.key === key || r.id === h.id)) return { ok: false, reason: "already_sent" };
+  if (priorHeadsUps.some((r) => r.moveKey === mk)) return { ok: false, reason: "same_move" };
+  if (
+    priorHeadsUps.some(
+      (r) => r.pair === h.pair && r.direction === h.direction && Math.abs(nowSec - r.createdAt) < ALERT_COOLDOWN_SEC,
+    )
+  ) {
+    return { ok: false, reason: "cooldown" };
+  }
+  const live = realAlerts.filter((a) => !isTestAlert(a) && isSupportedPair(a.pair) && a.setup);
+  if (live.some((a) => a.setup && moveKey(a.setup) === mk)) return { ok: false, reason: "entry_already_alerted" };
+  const stub = { id: h.id, pair: h.pair, direction: h.direction, dol: h.dol } as TradePlan;
+  if (findBlockingActiveSetup(stub, priorAlertsOf(live), candles1m, nowSec).active) {
+    return { ok: false, reason: "active_setup" };
+  }
+  return { ok: true };
+}
+
+let headsUps: HeadsUpRecord[] = [];
+
+function loadHeadsUps(): void {
+  try {
+    if (!fs.existsSync(HEADSUP_FILE)) return;
+    const parsed = JSON.parse(fs.readFileSync(HEADSUP_FILE, "utf8")) as HeadsUpRecord[];
+    headsUps = Array.isArray(parsed) ? parsed.filter((r) => isSupportedPair(r.pair)).slice(-MAX_ALERTS) : [];
+  } catch {
+    headsUps = [];
+  }
+}
+
+function saveHeadsUps(): void {
+  fs.mkdirSync(DATA_DIR, { recursive: true });
+  headsUps = headsUps.slice(-MAX_ALERTS);
+  fs.writeFileSync(HEADSUP_FILE, JSON.stringify(headsUps));
+}
+
 /** Only the newest alerts keep their (candle-heavy) chart snapshot, so alerts.json stays small. */
 const MAX_SNAPSHOTS = 60;
 
@@ -162,6 +243,7 @@ export function getAlertSnapshot(id: string, mode: "live" | "snapshot" = "live")
 }
 
 loadAlerts();
+loadHeadsUps();
 
 async function recordSetup(plan: TradePlan, candles1m: Candle[], nowSec: number): Promise<void> {
   const mk = moveKey(plan);
@@ -195,6 +277,32 @@ async function recordSetup(plan: TradePlan, candles1m: Candle[], nowSec: number)
   saveAlerts();
 }
 
+
+async function recordHeadsUp(h: HeadsUp, candles1m: Candle[], nowSec: number, fullSetupOnScan: TradePlan | null): Promise<void> {
+  const check = shouldEmitHeadsUp(h, headsUps, alerts, nowSec, candles1m, fullSetupOnScan);
+  if (!check.ok) return;
+  const message = formatHeadsUp(h, PUBLIC_URL);
+  // Record before sending so a slow Telegram call can never double-send on the next scan.
+  headsUps = [
+    ...headsUps,
+    {
+      id: h.id,
+      key: headsUpKey(h),
+      moveKey: headsUpMoveKey(h),
+      createdAt: Math.floor(Date.now() / 1000),
+      pair: h.pair,
+      direction: h.direction,
+      irlSweepTime: h.irlSweepTime,
+      telegram: "skipped",
+      message,
+    },
+  ];
+  saveHeadsUps();
+  const telegram = await sendTelegram(message);
+  headsUps = headsUps.map((r) => (r.id === h.id ? { ...r, telegram } : r));
+  saveHeadsUps();
+}
+
 export async function runScan(): Promise<DashboardState> {
   if (scanning && state) return state;
   scanning = true;
@@ -208,6 +316,11 @@ export async function runScan(): Promise<DashboardState> {
       if (pair.setup?.rrOk && pair.source === "LIVE" && pair.marketOpen === true) {
         const book = booksCache.find((b) => b.pair === pair.pair);
         await recordSetup(pair.setup, book?.candles["1m"] ?? [], nowSec);
+      }
+      // Heads-up only when this scan has no full 1m setup for the pair (never both on the same scan).
+      if (!pair.setup?.rrOk && pair.headsUp && pair.source === "LIVE" && pair.marketOpen === true) {
+        const book = booksCache.find((b) => b.pair === pair.pair);
+        await recordHeadsUp(pair.headsUp, book?.candles["1m"] ?? [], nowSec, pair.setup);
       }
     }
     lastScanAt = nowSec;

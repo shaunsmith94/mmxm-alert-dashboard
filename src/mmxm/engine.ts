@@ -18,6 +18,7 @@ import type {
   FairValueGap,
   Grade,
   Pair,
+  HeadsUp,
   PairScan,
   Roadblock,
   SmtEvent,
@@ -261,6 +262,34 @@ function anchorEvents(
   push(m5.earlySmtCisd, 5);
   push(m5.structuralCisd, 5);
   return out;
+}
+
+export interface EntryRange {
+  /** Exact worst price that still keeps >= 1:2 RR to DOL against the protected stop: (dol + 2*stop) / 3. */
+  limit1to2: number;
+  acceptableEntryLow: number;
+  acceptableEntryHigh: number;
+  /** Price beyond which the entry no longer qualifies (top of range for BUY, bottom for SELL). */
+  doNotChasePrice: number;
+  /** Fixed 1:2 target measured from the ideal entry midpoint. */
+  target2R: number;
+}
+
+/**
+ * Acceptable entry range that still keeps at least 1:2 RR to the DOL runner.
+ * BUY:  entryLow – max(entryHigh, min(limit1to2, partial))  (never chase above that, never below SL)
+ * SELL: min(entryLow, max(limit1to2, partial)) – entryHigh  (never chase below that, never above SL)
+ */
+export function computeEntryRange(plan: Pick<TradePlan, "direction" | "entryLow" | "entryHigh" | "entry" | "stop" | "partial" | "dol">): EntryRange {
+  const buy = plan.direction === "buy";
+  const limit1to2 = (plan.dol + 2 * plan.stop) / 3;
+  const target2R = buy ? plan.entry + 2 * (plan.entry - plan.stop) : plan.entry - 2 * (plan.stop - plan.entry);
+  if (buy) {
+    const maxChase = Math.max(plan.entryHigh, Math.min(limit1to2, plan.partial));
+    return { limit1to2, acceptableEntryLow: plan.entryLow, acceptableEntryHigh: maxChase, doNotChasePrice: maxChase, target2R };
+  }
+  const minChase = Math.min(plan.entryLow, Math.max(limit1to2, plan.partial));
+  return { limit1to2, acceptableEntryLow: minChase, acceptableEntryHigh: plan.entryHigh, doNotChasePrice: minChase, target2R };
 }
 
 function buildPlan(args: {
@@ -510,6 +539,9 @@ function buildPlan(args: {
     triggerTime: args.triggerTime,
     notes,
     ...(trigger ? { trigger } : {}),
+    ...(({ limit1to2: _l, ...range }) => range)(
+      computeEntryRange({ direction: args.direction, entryLow, entryHigh, entry, stop, partial, dol }),
+    ),
   };
 }
 
@@ -544,6 +576,9 @@ export function scanPair(
   let rejected: TradePlan | null = null;
   let roadblock: Roadblock = "none";
   let roadblockReason = "Waiting for 1H model";
+  /** Same HTF gates the real 1m entry needs (aligned 15m/5m, min alignment, no 5m roadblock, DOL not hit). */
+  let armedForEntry = false;
+  let notes1h = "1H model";
 
   if (!stayOut && draw) {
     const clean15Soup = Boolean(m15.turtleSoup && m15.turtleSoup.direction === draw);
@@ -585,6 +620,7 @@ export function scanPair(
       const strictH1 = detectStandardCisd(data.candles["1H"], h1.swings, true, 16);
       const erlAnchor = Boolean(strictH1 && strictH1.direction === h1.cisd.direction && strictH1.confirmIndex === h1.cisd.confirmIndex);
       notes.push(erlAnchor ? "1H ERL sweep + CISD" : "1H order-flow CISD");
+      notes1h = erlAnchor ? "1H ERL sweep + CISD" : "1H order-flow CISD";
     }
     if (rebalanced) notes.push("1H 50% EQ rebalance (optional confluence)");
     if (clean15Soup) notes.push("15m Turtle Soup");
@@ -605,6 +641,7 @@ export function scanPair(
     m15Parts.push(rb.reason);
 
     const minAlign = alignment["1H"] === draw && (alignment["15m"] === draw || clean15Soup || m5Aligned);
+    armedForEntry = !dolAlreadyHit && confirmationOk && minAlign && roadblock !== "blocked";
     if (
       !dolAlreadyHit &&
       confirmationOk &&
@@ -650,10 +687,52 @@ export function scanPair(
       : "Stay Out — no active 1H ERL sweep and CISD";
   }
 
+  // Pre-entry heads-up: HTF model armed (1H bias + aligned 15m/5m + post-anchor IRL sweep) but the
+  // full 1m entry (1m CISD → 50% EQ pullback into 1m FVG) has not printed yet.
+  let headsUp: HeadsUp | null = null;
+  if (!stayOut && draw && !setup && !rejected && armedForEntry) {
+    const anchorCloseSec = executionAnchorClose(anchorEvents(m15, m5, data, draw));
+    const dolTarget = originDol(h1, draw);
+    if (anchorCloseSec !== null && dolTarget !== null) {
+      const m1c = data.candles["1m"];
+      const irl = findIrlSweepAfterAnchor(
+        m1c,
+        m1.swings,
+        data.candles["5m"],
+        m5.swings,
+        draw,
+        anchorCloseSec,
+        -1,
+        m1c.length - 1,
+      );
+      const buy = draw === "buy";
+      const dolAhead = buy ? dolTarget > price : dolTarget < price;
+      if (irl && dolAhead) {
+        const h1SweepTime = h1.cisd ? data.candles["1H"][h1.cisd.sweepIndex]?.time ?? null : null;
+        const h1CisdTime = h1.cisd?.confirmTime ?? null;
+        headsUp = {
+          id: ["headsup", data.pair, draw, h1SweepTime ?? "none", h1CisdTime ?? "none", irl.time].join("|"),
+          pair: data.pair,
+          direction: draw,
+          session,
+          biasNote: notes1h,
+          h1SweepTime,
+          h1CisdTime,
+          dol: dolTarget,
+          irlSweepLevel: irl.level,
+          irlSweepPrice: irl.price,
+          irlSweepTime: irl.time,
+          price,
+        };
+      }
+    }
+  }
+
   return {
     pair: data.pair,
     price,
     source: data.source,
+    headsUp,
     sourceLabel: data.sourceLabel,
     session,
     marketOpen: data.marketOpen,
@@ -700,6 +779,7 @@ export function scanMarket(
 }
 
 export function formatPlan(plan: TradePlan): string {
+  const range = computeEntryRange(plan);
   const side = plan.direction === "buy" ? "BUY" : "SELL";
   const mode =
     plan.cisdMode === "early_smt"
@@ -711,10 +791,12 @@ export function formatPlan(plan: TradePlan): string {
     `MMXM ${side} ${plan.grade} | ${plan.pair}`,
     `Session: ${plan.session}`,
     `CISD: ${mode}`,
-    `Entry: ${formatPrice(plan.pair, plan.entryLow)} – ${formatPrice(plan.pair, plan.entryHigh)}`,
+    `Ideal Entry (1m FVG): ${formatPrice(plan.pair, plan.entryLow)} – ${formatPrice(plan.pair, plan.entryHigh)}`,
+    `Acceptable Entry (≥1:2 RR): ${formatPrice(plan.pair, range.acceptableEntryLow)} – ${formatPrice(plan.pair, range.acceptableEntryHigh)} (don't chase past ${formatPrice(plan.pair, range.doNotChasePrice)})`,
     `Protected SL: ${formatPrice(plan.pair, plan.stop)}`,
-    `Partial TP: ${formatPrice(plan.pair, plan.partial)}`,
-    `DOL Runner: ${formatPrice(plan.pair, plan.dol)}`,
+    `TP (1:2 Target): ${formatPrice(plan.pair, range.target2R)}`,
+    `Partial TP (context): ${formatPrice(plan.pair, plan.partial)}`,
+    `DOL Runner (context): ${formatPrice(plan.pair, plan.dol)}`,
     `RR to DOL TP2: 1:${plan.rr.toFixed(2)}${plan.partialRr !== undefined ? ` (Partial TP1 1:${plan.partialRr.toFixed(2)})` : ""}`,
     ...(plan.trigger?.irlSweep
       ? [
@@ -726,5 +808,21 @@ export function formatPlan(plan: TradePlan): string {
           `Current-leg 50% EQ: ${formatPrice(plan.pair, plan.trigger.leg.eq)} (leg ${formatPrice(plan.pair, plan.trigger.leg.low)} → ${formatPrice(plan.pair, plan.trigger.leg.high)}${plan.trigger.leg.pullbackTime !== null ? ", pullback validated" : ", awaiting pullback"})`,
         ]
       : []),
+  ].join("\n");
+}
+
+export const DASHBOARD_URL = "https://mmxm-alert-dashboard.onrender.com";
+
+/** Pre-entry heads-up Telegram message. Clearly not an entry. */
+export function formatHeadsUp(h: HeadsUp, dashboardUrl = DASHBOARD_URL): string {
+  const side = h.direction === "buy" ? "BUY" : "SELL";
+  return [
+    `👀 MMXM HEADS-UP | ${h.pair} ${side}`,
+    `Session: ${h.session}`,
+    `1H bias: ${side} (${h.biasNote})`,
+    `DOL target: ${formatPrice(h.pair, h.dol)}`,
+    `IRL sweep: ${formatPrice(h.pair, h.irlSweepLevel)} (swept to ${formatPrice(h.pair, h.irlSweepPrice)})`,
+    "Waiting for 1m CISD + 50% EQ pullback into 1m FVG — do not enter yet",
+    `Dashboard: ${dashboardUrl}`,
   ].join("\n");
 }

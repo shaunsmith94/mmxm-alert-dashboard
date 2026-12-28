@@ -233,6 +233,13 @@ export interface TradePlan {
   triggerTime: number;
   notes: string[];
   trigger?: TradeTrigger;
+  /** Acceptable entry range that still keeps >= 1:2 RR to DOL (see computeEntryRange). */
+  acceptableEntryLow?: number;
+  acceptableEntryHigh?: number;
+  /** BUY: highest acceptable entry. SELL: lowest acceptable entry. */
+  doNotChasePrice?: number;
+  /** Fixed 1:2 target from the ideal entry midpoint. */
+  target2R?: number;
 }
 
 export type MarkerRole =
@@ -353,8 +360,29 @@ export interface PairScan {
   preferLagging: boolean;
   setup: TradePlan | null;
   rejected: TradePlan | null;
+  /** Pre-entry armed stage (HTF aligned + IRL sweep, 1m entry not yet formed). Never a trade. */
+  headsUp?: HeadsUp | null;
   timeframes: Record<Timeframe, TimeframeState>;
   updatedAt: number;
+}
+
+/** Pre-entry heads-up: the pair is armed, but there is no 1m entry yet. */
+export interface HeadsUp {
+  id: string;
+  pair: Pair;
+  direction: Direction;
+  session: Session;
+  /** "1H ERL sweep + CISD" or "1H order-flow CISD". */
+  biasNote: string;
+  h1SweepTime: number | null;
+  h1CisdTime: number | null;
+  dol: number;
+  /** Internal liquidity level that was swept. */
+  irlSweepLevel: number;
+  /** Extreme price of the sweep candle. */
+  irlSweepPrice: number;
+  irlSweepTime: number;
+  price: number;
 }
 
 export interface ChartPayload {
