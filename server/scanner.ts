@@ -9,6 +9,7 @@ import type { AlertRecord, AlertSnapshot, Candle, ChartPayload, DashboardState, 
 import { extendOandaHistory1m, loadBooks, loadOandaHistoryBooks, oandaConfigured, telegramConfigured } from "./feeds";
 import { findLatestHistoricalSetup, type HistoricalSetup } from "../src/mmxm/backscan";
 import { buildReplayBooks } from "../src/mmxm/replay";
+import { findBlockingActiveSetup, type PriorAlert } from "../src/mmxm/dedup";
 import { sendTelegram } from "./telegram";
 
 const DATA_DIR = path.resolve(process.cwd(), "data");
@@ -45,11 +46,28 @@ export function moveKey(plan: TradePlan): string {
  * - Blocks any second alert on the same 1H model (even across Standard / Early SMT / Structural modes)
  * - Enforces a per-pair, per-direction cooldown window (`ALERT_COOLDOWN_SEC`)
  */
+export function priorAlertsOf(existing: AlertRecord[]): PriorAlert[] {
+  return existing.map((a) => ({
+    id: a.id,
+    createdAt: a.createdAt,
+    pair: a.pair,
+    direction: a.direction,
+    setup: a.setup,
+    test: isTestAlert(a),
+  }));
+}
+
 export function shouldEmitAlert(
   plan: TradePlan,
   existing: AlertRecord[],
   nowSec: number,
-): { ok: boolean; reason?: "duplicate_id" | "same_1h_model" | "cooldown" } {
+  /**
+   * 1m candles of `plan.pair` up to now. When given, a new alert is also blocked while an earlier
+   * alert on the same pair + direction is still unresolved (neither SL nor DOL TP2 hit), even after
+   * the 45m cooldown and even if the 1H model label changed.
+   */
+  candles1m?: readonly Candle[],
+): { ok: boolean; reason?: "duplicate_id" | "same_1h_model" | "cooldown" | "active_setup" } {
   const live = existing.filter((a) => !isTestAlert(a) && isSupportedPair(a.pair));
   if (live.some((a) => a.id === plan.id || a.setup?.id === plan.id)) {
     return { ok: false, reason: "duplicate_id" };
@@ -66,6 +84,9 @@ export function shouldEmitAlert(
   );
   if (recentSameDir) {
     return { ok: false, reason: "cooldown" };
+  }
+  if (candles1m && findBlockingActiveSetup(plan, priorAlertsOf(live), candles1m, nowSec).active) {
+    return { ok: false, reason: "active_setup" };
   }
   return { ok: true };
 }
@@ -145,7 +166,7 @@ loadAlerts();
 async function recordSetup(plan: TradePlan, candles1m: Candle[], nowSec: number): Promise<void> {
   const mk = moveKey(plan);
   if (seen.has(plan.id) || seenMoves.has(mk)) return;
-  const check = shouldEmitAlert(plan, alerts, nowSec);
+  const check = shouldEmitAlert(plan, alerts, nowSec, candles1m);
   if (!check.ok) return;
   seen.add(plan.id);
   seenMoves.add(mk);

@@ -518,3 +518,7 @@ export function backscanWindow(
     rejectedSamples,
   };
 }
+
+// Shared active-setup / same-DOL dedup guard (also used by the live scanner) for replay-style backtests.
+export { findBlockingActiveSetup, isSetupUnresolved, sameDolLevel, DOL_SAME_TOLERANCE } from "./dedup";
+export type { PriorAlert, ActiveSetupCheck } from "./dedup";
