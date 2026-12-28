@@ -163,17 +163,37 @@ function candidateCisds(
 }
 
 /**
- * Strict 1H 50% EQ check: judged on live/current price (never the stale closed 1H bar),
- * with no 15m-EQ or "any FVG" substitute.
+ * 1H 50% EQ rebalance (pullback-tap):
+ * A 1H model counts as rebalanced when any 1H or 15m candle at/after the 1H CISD confirmation
+ * tapped 1H 50% EQ (BUY: low <= EQ, SELL: high >= EQ), OR live price is currently inside 1H EQ.
+ * The model is void if price has already reached/swept the 1H DOL after that confirmation.
  */
-function rebalancedTo1hEq(
+export function rebalancedTo1hEq(
   state1h: TimeframeState,
   livePrice: number,
   direction: Direction,
+  h1Candles: Candle[],
+  m15Candles: Candle[],
+  m1Candles: Candle[] = [],
 ): boolean {
-  if (!state1h.equilibrium) return false;
-  if (direction === "buy") return inDiscount(livePrice, state1h.equilibrium);
-  return inPremium(livePrice, state1h.equilibrium);
+  const eq = state1h.equilibrium;
+  if (!eq || !state1h.cisd) return false;
+  const confirmTime = state1h.cisd.confirmTime;
+  const buy = direction === "buy";
+  const tapped = (c: Candle) => (buy ? c.low <= eq.eq : c.high >= eq.eq);
+  const after = (c: Candle) => c.time >= confirmTime;
+  const tap =
+    h1Candles.some((c) => after(c) && tapped(c)) ||
+    m15Candles.some((c) => after(c) && tapped(c)) ||
+    (buy ? inDiscount(livePrice, eq) : inPremium(livePrice, eq));
+  if (!tap) return false;
+
+  const dol = originDol(state1h, direction);
+  if (dol !== null) {
+    const reached = (c: Candle) => c.time > confirmTime && (buy ? c.high >= dol : c.low <= dol);
+    if (h1Candles.some(reached) || m15Candles.some(reached) || m1Candles.some(reached)) return false;
+  }
+  return true;
 }
 
 function fiveMinuteRoadblock(
@@ -228,16 +248,13 @@ function buildPlan(args: {
   const eq = args.h1.equilibrium;
   const livePrice = args.m1.lastPrice;
   if (!eq) return null;
-  if (args.direction === "buy" && !inDiscount(livePrice, eq)) return null;
-  if (args.direction === "sell" && !inPremium(livePrice, eq)) return null;
+  // 1H EQ is satisfied by a post-1H-CISD pullback tap (checked in scanPair before buildPlan).
+  // Do not require live price or the entry midpoint to still sit inside 1H EQ after displacement.
 
   const buy = args.direction === "buy";
   const entryLow = gap.bottom;
   const entryHigh = gap.top;
   const entry = (gap.bottom + gap.top) / 2;
-  // Entry price itself must also sit in 1H discount (BUY) or 1H premium (SELL).
-  if (buy && !inDiscount(entry, eq)) return null;
-  if (!buy && !inPremium(entry, eq)) return null;
 
   const protectedSwing =
     cisd.protectedSwing ??
@@ -422,7 +439,7 @@ export function scanPair(
       roadblockReason = "Waiting for 15m aligned model or 15m Turtle Soup";
     }
 
-    const rebalanced = rebalancedTo1hEq(h1, price, draw);
+    const rebalanced = rebalancedTo1hEq(h1, price, draw, data.candles["1H"], data.candles["15m"], data.candles["1m"]);
     const m1Candidates = candidateCisds(m1, data.pair, smt).filter((c) => c.cisd.direction === draw);
     const alignedCount = TIMEFRAMES.filter((tf) => timeframes[tf].alignment === draw).length;
     const preferLagging = Boolean(smt && data.pair === smt.laggingPair);

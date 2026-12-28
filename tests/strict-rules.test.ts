@@ -385,3 +385,67 @@ describe("Tightened EU <-> GU SMT", () => {
     expect(findPostCisdIrlSweep(candles, detectSwings(candles, "EUR/USD"), "buy", 1, 2, 1.095)).toBeNull();
   });
 });
+
+describe("1H 50% EQ pullback-tap", () => {
+  const now = Date.UTC(2026, 11, 18, 16, 0, 0) / 1000;
+
+  it("PASSES when a post-1H-CISD pullback tapped 1H EQ even if live price has displaced above EQ (BUY)", () => {
+    const book = makeBook("EUR/USD", now);
+    const base = scanPair(book, null, now);
+    expect(base.setup).not.toBeNull();
+    expect(base.setup?.direction).toBe("buy");
+    const eq = base.timeframes["1H"].equilibrium!.eq;
+    const last = book.candles["1m"][book.candles["1m"].length - 1];
+    last.close = eq + 0.0004;
+    last.high = Math.max(last.high, last.close);
+    const scan = scanPair(book, null, now);
+    expect(scan.price).toBeGreaterThan(eq);
+    expect(scan.setup).not.toBeNull();
+    expect(scan.setup?.notes).toContain("1H 50% EQ rebalance");
+  });
+
+  it("PASSES when a post-1H-CISD pullback tapped 1H EQ even if live price has displaced below EQ (SELL)", () => {
+    const sell = buildReplaySellBook("EUR/USD", now);
+    const book: PairCandles = {
+      pair: "EUR/USD",
+      source: "LIVE",
+      sourceLabel: "test",
+      marketOpen: true,
+      candles: structuredClone(sell.byTf),
+    };
+    const base = scanPair(book, null, now);
+    expect(base.setup).not.toBeNull();
+    expect(base.setup?.direction).toBe("sell");
+    const eq = base.timeframes["1H"].equilibrium!.eq;
+    const last = book.candles["1m"][book.candles["1m"].length - 1];
+    last.close = eq - 0.0004;
+    last.low = Math.min(last.low, last.close);
+    const scan = scanPair(book, null, now);
+    expect(scan.price).toBeLessThan(eq);
+    expect(scan.setup).not.toBeNull();
+    expect(scan.setup?.notes).toContain("1H 50% EQ rebalance");
+  });
+
+  it("BLOCKS when no candle after the 1H CISD ever tapped 1H 50% EQ", () => {
+    const book = makeBook("EUR/USD", now);
+    const base = scanPair(book, null, now);
+    expect(base.setup).not.toBeNull();
+    const h1 = base.timeframes["1H"];
+    const eq = h1.equilibrium!.eq;
+    const confirmTime = h1.cisd!.confirmTime;
+    const lift = (c: Candle) => {
+      if (c.time < confirmTime) return c;
+      const floor = eq + 0.00015;
+      if (c.low >= floor) return c;
+      const shift = floor - c.low;
+      return { ...c, open: c.open + shift, high: c.high + shift, low: c.low + shift, close: c.close + shift };
+    };
+    // Keep the displacement above EQ on every timeframe after the 1H CISD, so nothing taps discount.
+    book.candles["1H"] = book.candles["1H"].map(lift);
+    book.candles["15m"] = book.candles["15m"].map(lift);
+    book.candles["5m"] = book.candles["5m"].map(lift);
+    book.candles["1m"] = book.candles["1m"].map(lift);
+    const scan = scanPair(book, null, now);
+    expect(scan.setup).toBeNull();
+  });
+});
