@@ -62,7 +62,7 @@ export function analyzeTimeframe(
   const fvgs = detectFvgs(candles, pipSize(pair) * 0.8, timeframe === "1m" ? 240 : 160);
   const equilibrium = currentLegEquilibrium(candles, swings);
   const requireErl = timeframe === "4H" || timeframe === "1H";
-  const maxAgeBars = timeframe === "1H" ? 6 : undefined;
+  const maxAgeBars = timeframe === "1H" ? 16 : undefined;
   const cisd = detectStandardCisd(candles, swings, requireErl, maxAgeBars);
   let earlySmtCisd = null;
   let structuralCisd = null;

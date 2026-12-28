@@ -255,6 +255,7 @@ function buildPlan(args: {
   m15Note: string | null;
   smt: SmtEvent | null;
   h1EqTapped?: boolean;
+  h4Poi?: boolean;
 }): TradePlan | null {
   const sweepIndex = args.cisd.sweepIndex;
   const cisd = args.cisd;
@@ -350,6 +351,9 @@ function buildPlan(args: {
     direction: args.direction,
     alignedCount: args.alignedCount,
   });
+  // 4H FVG POI is a grade booster, not a hard blocker. A++ still requires an inverted entry gap.
+  if (args.h4Poi && grade === "A") grade = "A+";
+  else if (args.h4Poi && grade === "A+" && entryIsIfvg) grade = "A++";
   // Optional 1H 50% EQ tap is logged as confluence. It does not award A++ unless the entry gap is inverted.
   const notes = [
     ...args.notes,
@@ -456,9 +460,7 @@ export function scanPair(
     roadblock = rb.roadblock;
     roadblockReason = rb.reason;
 
-    if (!h4Poi) {
-      roadblockReason = "Waiting for 1H ERL sweep into active 4H FVG POI";
-    } else if (!m15Aligned) {
+    if (!m15Aligned) {
       roadblockReason = "Waiting for 15m aligned model or 15m Turtle Soup";
     }
 
@@ -489,7 +491,6 @@ export function scanPair(
 
     const minAlign = alignment["1H"] === draw && (alignment["15m"] === draw || clean15Soup);
     if (
-      h4Poi &&
       !dolAlreadyHit &&
       m15Aligned &&
       minAlign &&
@@ -514,6 +515,7 @@ export function scanPair(
           smt,
           m15Note: m15Parts.length ? "15m confirmation: " + m15Parts.join(", ") : null,
           h1EqTapped: rebalanced,
+          h4Poi: Boolean(h4Poi),
         });
         if (plan) {
           if (plan.rrOk) {

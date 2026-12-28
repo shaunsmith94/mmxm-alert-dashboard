@@ -398,10 +398,9 @@ export function backscanWindow(
       g.minutesEvaluated++;
       const h = htfCheck(book, t);
       if (h.h1Cisd) g.h1Cisd++;
-      if (h.h4Poi) {
-        g.h4Poi++;
-        anyHtf = true;
-      }
+      if (h.h4Poi) g.h4Poi++;
+      // 4H FVG POI is optional confluence, so keep scanning whenever a 1H model is active.
+      if (h.h1Cisd) anyHtf = true;
     }
     if (!anyHtf) continue;
 

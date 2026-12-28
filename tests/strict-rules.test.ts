@@ -33,13 +33,14 @@ describe("Strict pair scope (EUR/USD & GBP/USD only)", () => {
 });
 
 describe("Strict 4H FVG POI enforcement", () => {
-  it("rejects setup when 1H sweep does not trade into an active 4H FVG", () => {
+  it("allows a setup without 4H FVG POI, and badges/boosts grade when the 4H FVG POI is present", () => {
     const now = Date.UTC(2026, 11, 18, 16, 0, 0) / 1000;
-    const book = makeBook("EUR/USD", now);
-    // Baseline replay passes
-    expect(scanPair(book, null, now).setup).not.toBeNull();
+    const withPoi = makeBook("EUR/USD", now);
+    const base = scanPair(withPoi, null, now);
+    expect(base.setup).not.toBeNull();
+    expect(base.setup!.notes).toContain("4H FVG POI");
 
-    // Shift all 4H candles far away so no active 4H FVG overlaps the 1H sweep candle
+    const book = makeBook("EUR/USD", now);
     book.candles["4H"] = book.candles["4H"].map((c) => ({
       ...c,
       open: c.open + 0.05,
@@ -48,8 +49,9 @@ describe("Strict 4H FVG POI enforcement", () => {
       close: c.close + 0.05,
     }));
     const scan = scanPair(book, null, now);
-    expect(scan.setup).toBeNull();
-    expect(scan.roadblockReason).toMatch(/4H FVG/i);
+    expect(scan.setup).not.toBeNull();
+    expect(scan.setup!.notes).not.toContain("4H FVG POI");
+    expect(scan.setup!.grade).not.toBe("A++");
   });
 
   it("rejects 4H FVG when 1H sweep candle body closes completely beyond it", () => {
@@ -483,5 +485,45 @@ describe("Minimum 1:2 RR is measured to DOL TP2", () => {
     const partialRr = Math.abs(plan.partial - plan.entry) / risk;
     expect(plan.rr).toBeCloseTo(dolRr, 6);
     expect(plan.partialRr).toBeCloseTo(partialRr, 6);
+  });
+});
+
+describe("1H model expiry is 16 hours", () => {
+  it("keeps a 1H CISD valid at 16 bars and expires it after 16 bars", () => {
+    const now = Date.UTC(2026, 11, 18, 16, 0, 0) / 1000;
+    const h1 = makeBook("EUR/USD", now).candles["1H"];
+    const base = detectStandardCisd(h1, detectSwings(h1, "EUR/USD"), true, 16);
+    expect(base).not.toBeNull();
+    const confirm = base!.confirmIndex;
+    const extend = (age: number) => {
+      const copy = h1.slice();
+      while (copy.length - 1 - confirm < age) {
+        const last = copy[copy.length - 1];
+        const px = last.close;
+        copy.push({
+          time: last.time + 3600,
+          open: px,
+          high: px + 0.0002,
+          low: px - 0.0001,
+          close: px + 0.00005,
+          volume: 1,
+        });
+      }
+      return copy;
+    };
+    const at16 = extend(16);
+    expect(at16.length - 1 - confirm).toBe(16);
+    const kept = detectStandardCisd(at16, detectSwings(at16, "EUR/USD"), true, 16);
+    expect(kept?.confirmIndex).toBe(confirm);
+
+    const at17 = extend(17);
+    expect(at17.length - 1 - confirm).toBe(17);
+    expect(detectStandardCisd(at17, detectSwings(at17, "EUR/USD"), true, 16)).toBeNull();
+
+    const invalidated = extend(6);
+    const sweepLow = invalidated[base!.sweepIndex].low;
+    const last = invalidated[invalidated.length - 1];
+    invalidated[invalidated.length - 1] = { ...last, close: sweepLow - 0.0002, low: sweepLow - 0.0003 };
+    expect(detectStandardCisd(invalidated, detectSwings(invalidated, "EUR/USD"), true, 16)).toBeNull();
   });
 });
