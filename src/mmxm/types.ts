@@ -226,6 +226,8 @@ export interface TradePlan {
   partial: number;
   dol: number;
   rr: number;
+  /** RR from entry to Partial TP1. The >= 1:2 gate uses `rr`, which is measured to DOL TP2. */
+  partialRr?: number;
   rrOk: boolean;
   rejectedReason: string | null;
   triggerTime: number;

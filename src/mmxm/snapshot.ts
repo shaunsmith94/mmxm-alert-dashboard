@@ -346,7 +346,7 @@ export function buildReasons(plan: TradePlan): SnapshotReason[] {
   });
   reasons.push({
     title: "Targets & risk:reward",
-    detail: `Partial TP ${f(plan.partial)} (nearest internal liquidity), DOL runner ${f(plan.dol)}. Entry ${f(plan.entry)} → 1:${plan.rr.toFixed(2)} RR to the partial (minimum 1:2).`,
+    detail: `Partial TP ${f(plan.partial)} (nearest internal liquidity${plan.partialRr !== undefined ? `, 1:${plan.partialRr.toFixed(2)} RR` : ""}), DOL runner ${f(plan.dol)}. Entry ${f(plan.entry)} → 1:${plan.rr.toFixed(2)} RR to DOL TP2 (minimum 1:2).`,
   });
   if (plan.notes.length) reasons.push({ title: "Confluence", detail: plan.notes.join(" · ") });
   return reasons;

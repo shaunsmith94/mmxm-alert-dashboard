@@ -334,11 +334,13 @@ function buildPlan(args: {
     return null;
   }
 
-  const rr = rrRatio(args.direction, entry, stop, partial);
+  const partialRr = rrRatio(args.direction, entry, stop, partial);
+  // Minimum 1:2 is judged to the main DOL (TP2), not the first internal partial (TP1).
+  const rr = rrRatio(args.direction, entry, stop, dol);
   const rrOk = rr >= 2;
   const rejectedReason = rrOk
     ? null
-    : `Nearest internal liquidity is ${rr.toFixed(2)}R — minimum 1:2 RR required`;
+    : `DOL TP2 is ${rr.toFixed(2)}R — minimum 1:2 RR to DOL required (Partial TP1 is ${partialRr.toFixed(2)}R)`;
 
   // Honest grading & notes: only badge "1m iFVG" and boost grade when the actual entry gap is inverted.
   const entryIsIfvg = gap.inverted;
@@ -397,6 +399,7 @@ function buildPlan(args: {
     partial,
     dol,
     rr,
+    partialRr,
     rrOk,
     rejectedReason,
     triggerTime: args.triggerTime,
@@ -592,7 +595,7 @@ export function formatPlan(plan: TradePlan): string {
     `Protected SL: ${formatPrice(plan.pair, plan.stop)}`,
     `Partial TP: ${formatPrice(plan.pair, plan.partial)}`,
     `DOL Runner: ${formatPrice(plan.pair, plan.dol)}`,
-    `RR: 1:${plan.rr.toFixed(2)}`,
+    `RR to DOL TP2: 1:${plan.rr.toFixed(2)}${plan.partialRr !== undefined ? ` (Partial TP1 1:${plan.partialRr.toFixed(2)})` : ""}`,
     ...(plan.trigger?.irlSweep
       ? [
           `Sequence: CISD → IRL sweep (${formatPrice(plan.pair, plan.trigger.irlSweep.level)}) → 50% EQ`,

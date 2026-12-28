@@ -129,8 +129,8 @@ describe("Strict 15m confirmation (NO 5m-only shortcut)", () => {
     // Flatten 15m tail into a neutral gentle drift with no 15m CISD or 15m Turtle Soup (5m stays bullish)
     const m15 = book.candles["15m"];
     const base = m15[m15.length - 1].close;
-    for (let i = m15.length - 20; i < m15.length; i++) {
-      const p = base + (i - (m15.length - 20)) * 0.00001;
+    for (let i = m15.length - 200; i < m15.length; i++) {
+      const p = base + (i - (m15.length - 200)) * 0.00001;
       m15[i] = { ...m15[i], open: p, high: p + 0.00002, low: p - 0.00002, close: p + 0.00001 };
     }
     const scan = scanPair(book, null, now);
@@ -456,5 +456,32 @@ describe("1H 50% EQ pullback-tap", () => {
       },
     ];
     expect(scanPair(book, null, now2).setup).toBeNull();
+  });
+});
+
+describe("Minimum 1:2 RR is measured to DOL TP2", () => {
+  const now = Date.UTC(2026, 11, 18, 16, 0, 0) / 1000;
+
+  it("PASSES when DOL TP2 RR >= 2 even if Partial TP1 RR is under 2", () => {
+    const book = makeBook("EUR/USD", now);
+    book.candles["15m"][484] = { ...book.candles["15m"][484], high: 1.1017 };
+    const scan = scanPair(book, null, now);
+    expect(scan.setup).not.toBeNull();
+    expect(scan.setup!.partialRr).toBeLessThan(2);
+    expect(scan.setup!.rr).toBeGreaterThanOrEqual(2);
+    expect(scan.setup!.rrOk).toBe(true);
+    expect(scan.setup!.dol).toBeGreaterThan(scan.setup!.partial);
+  });
+
+  it("still reports Partial TP1 separately and gates on DOL TP2", () => {
+    const book = makeBook("EUR/USD", now);
+    const scan = scanPair(book, null, now);
+    expect(scan.setup).not.toBeNull();
+    const plan = scan.setup!;
+    const risk = Math.abs(plan.entry - plan.stop);
+    const dolRr = Math.abs(plan.dol - plan.entry) / risk;
+    const partialRr = Math.abs(plan.partial - plan.entry) / risk;
+    expect(plan.rr).toBeCloseTo(dolRr, 6);
+    expect(plan.partialRr).toBeCloseTo(partialRr, 6);
   });
 });

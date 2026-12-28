@@ -36,7 +36,7 @@ export const PLAYBOOK = [
       "Wait for 1H rebalance to 50% EQ, then require a 15m aligned model or clean 15m Turtle Soup (no 5m-only shortcut).",
       "5m roadblock: no 1m entry while a structured 5m counter-model is active.",
       "Strict trigger sequence: CISD → post-CISD internal liquidity (IRL) sweep → rebalance to 50% EQ into the 1m FVG/iFVG.",
-      "Stop strictly beyond the protected 1m swing. Partial at nearest internal liquidity >= 1:2 RR; runner to 1H DOL.",
+      "Stop strictly beyond the protected 1m swing. Partial at nearest internal liquidity; minimum 1:2 RR is measured to the 1H DOL runner (TP2).",
       "A = aligned trigger. A+ adds entry iFVG or SMT. A++ needs entry iFVG plus SMT or 4+ timeframes aligned.",
     ],
   },
