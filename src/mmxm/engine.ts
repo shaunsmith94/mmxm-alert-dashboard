@@ -1,6 +1,6 @@
 import { analyzeTimeframe, htfDrawFrom1h, originDol } from "./analyze";
 import { formatPrice } from "./candles";
-import { findPostCisdIrlSweep } from "./cisd";
+import { executionAnchorClose, findIrlSweepAfterAnchor, findPostCisdIrlSweep } from "./cisd";
 import { computeCurrentLeg, inDiscount, inPremium } from "./equilibrium";
 import { priceInGap } from "./fvg";
 import { detectSmt } from "./smt";
@@ -238,6 +238,30 @@ function fiveMinuteRoadblock(
   return { roadblock: "none", reason: "No structured 5m counter-model" };
 }
 
+
+function anchorEvents(
+  m15: TimeframeState,
+  m5: TimeframeState,
+  data: PairCandles,
+  draw: Direction,
+): Array<{ confirmTime: number; timeframeMinutes: number }> {
+  const out: Array<{ confirmTime: number; timeframeMinutes: number }> = [];
+  const push = (cisd: CisdEvent | null | undefined, minutes: number) => {
+    if (cisd && cisd.direction === draw) out.push({ confirmTime: cisd.confirmTime, timeframeMinutes: minutes });
+  };
+  push(m15.cisd, 15);
+  push(m15.earlySmtCisd, 15);
+  push(m15.structuralCisd, 15);
+  if (m15.turtleSoup && m15.turtleSoup.direction === draw) {
+    const c = data.candles["15m"][m15.turtleSoup.sweepIndex];
+    if (c) out.push({ confirmTime: c.time, timeframeMinutes: 15 });
+  }
+  push(m5.cisd, 5);
+  push(m5.earlySmtCisd, 5);
+  push(m5.structuralCisd, 5);
+  return out;
+}
+
 function buildPlan(args: {
   pair: Pair;
   direction: Direction;
@@ -256,6 +280,9 @@ function buildPlan(args: {
   smt: SmtEvent | null;
   h1EqTapped?: boolean;
   h4Poi?: boolean;
+  anchorCloseSec: number | null;
+  m5Candles: Candle[];
+  m5Swings: TimeframeState["swings"];
 }): TradePlan | null {
   const sweepIndex = args.cisd.sweepIndex;
   const cisd = args.cisd;
@@ -290,28 +317,46 @@ function buildPlan(args: {
     ? Math.min(protectedSwing, ...leg1m.map((c) => c.low))
     : Math.max(protectedSwing, ...leg1m.map((c) => c.high));
 
-  // Strict chronological sequence required by Shaun:
-  // 1) CISD occurs first (confirmIndex > sweepIndex)
-  // 2) After CISD, price sweeps internal range liquidity (IRL) without breaking sweepExtreme
-  // 3) Price rebalances back to current-leg 50% EQ at or after the IRL sweep
-  const irlSweep = findPostCisdIrlSweep(
+  // Chronological sequence:
+  // 1) 15m/5m CISD (or 15m Turtle Soup) confirms first
+  // 2) After that anchor, price sweeps internal liquidity on 5m or 1m.
+  //    The 1m sweep that starts the 1m entry model counts when it is after the anchor.
+  // 3) After the 1m CISD displacement, price rebalances to the current-leg 50% EQ.
+  if (args.anchorCloseSec === null) return null;
+  let irlSweep = findIrlSweepAfterAnchor(
     args.m1Candles,
     args.m1.swings,
+    args.m5Candles,
+    args.m5Swings,
     args.direction,
+    args.anchorCloseSec,
     sweepIndex,
     cisd.confirmIndex,
-    sweepExtreme,
   );
+  if (!irlSweep) {
+    // Keep a post-1m-CISD internal sweep only when it itself happened after the HTF anchor.
+    const later = findPostCisdIrlSweep(
+      args.m1Candles,
+      args.m1.swings,
+      args.direction,
+      sweepIndex,
+      cisd.confirmIndex,
+      sweepExtreme,
+    );
+    if (later && later.time >= args.anchorCloseSec) irlSweep = later;
+  }
   if (!irlSweep) return null;
 
+  const pullbackGate = irlSweep.index > cisd.confirmIndex ? irlSweep.index : cisd.confirmIndex + 1;
   const currentLeg = computeCurrentLeg(
     args.m1Candles,
     args.direction,
     sweepIndex,
     cisd.confirmIndex,
-    irlSweep.index,
+    pullbackGate,
   );
   if (!currentLeg || currentLeg.pullbackTime === null) return null;
+  if (currentLeg.pullbackTime < irlSweep.time) return null;
 
   const buffer = Math.abs(entry) * 0.00008;
   const stop = buy ? sweepExtreme - buffer : sweepExtreme + buffer;
@@ -357,7 +402,7 @@ function buildPlan(args: {
   // Optional 1H 50% EQ tap is logged as confluence. It does not award A++ unless the entry gap is inverted.
   const notes = [
     ...args.notes,
-    "CISD → IRL sweep → 50% EQ",
+    "15m/5m CISD → IRL sweep → 1m CISD → 50% EQ",
     entryIsIfvg ? "1m iFVG" : "1m FVG",
   ];
 
@@ -516,6 +561,9 @@ export function scanPair(
           m15Note: m15Parts.length ? "15m confirmation: " + m15Parts.join(", ") : null,
           h1EqTapped: rebalanced,
           h4Poi: Boolean(h4Poi),
+          anchorCloseSec: executionAnchorClose(anchorEvents(m15, m5, data, draw)),
+          m5Candles: data.candles["5m"],
+          m5Swings: m5.swings,
         });
         if (plan) {
           if (plan.rrOk) {

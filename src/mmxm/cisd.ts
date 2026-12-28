@@ -319,3 +319,135 @@ export function cisdModeLabel(mode: CisdMode): string {
   if (mode === "structural") return "Structural CISD (Vid 4)";
   return "Standard CISD";
 }
+
+
+/**
+ * Anchor for the execution sequence: the moment the 15m (or 5m) CISD / 15m Turtle Soup
+ * is confirmed. Returns the close time (unix sec) of the earliest aligned anchor candle.
+ * 15m confirmation is required by the engine, so a 5m CISD only moves the anchor earlier.
+ */
+export function executionAnchorClose(
+  anchors: Array<{ confirmTime: number; timeframeMinutes: number }>,
+): number | null {
+  if (!anchors.length) return null;
+  return Math.min(...anchors.map((a) => a.confirmTime + a.timeframeMinutes * 60));
+}
+
+function swingSweptBy(
+  candles: Candle[],
+  swings: Swing[],
+  direction: Direction,
+  i: number,
+  allowErl: boolean,
+  anchorCloseSec: number,
+): { price: number; time: number } | null {
+  const buy = direction === "buy";
+  const kind: "high" | "low" = buy ? "low" : "high";
+  const c = candles[i];
+  for (let sIdx = swings.length - 1; sIdx >= 0; sIdx--) {
+    const s = swings[sIdx];
+    if (s.index >= i) continue;
+    if (s.kind !== kind) continue;
+    // Internal swing, or a swing that formed after the 15m/5m anchor (internal to that leg),
+    // or any swing taken by the 1m entry sweep itself when allowErl is set by the caller.
+    const internal = s.range === "IRL" || s.time >= anchorCloseSec || allowErl;
+    if (!internal) continue;
+    const swept = buy ? c.low < s.price : c.high > s.price;
+    if (!swept) continue;
+    if (!isFreshBreak(candles, s, i)) continue;
+    return { price: s.price, time: s.time };
+  }
+  return null;
+}
+
+function indexAtOrBefore(candles: Candle[], time: number): number {
+  let idx = -1;
+  for (let i = 0; i < candles.length; i++) {
+    if (candles[i].time <= time) idx = i;
+    else break;
+  }
+  return idx;
+}
+
+/**
+ * IRL sweep after the 15m/5m CISD (or 15m Turtle Soup) anchor.
+ * The 1m liquidity sweep that starts the 1m entry model counts when that sweep candle
+ * is at or after the anchor close. A later 5m or 1m sweep of an internal swing also counts.
+ * A post-1m-CISD internal sweep remains valid when it is the sweep that occurred.
+ * Returned index is on the 1m series so the 50% EQ pullback can be gated against it.
+ */
+export function findIrlSweepAfterAnchor(
+  m1: Candle[],
+  m1Swings: Swing[],
+  m5: Candle[],
+  m5Swings: Swing[],
+  direction: Direction,
+  anchorCloseSec: number,
+  entrySweepIndex: number,
+  entryConfirmIndex: number,
+): IrlSweepEvent | null {
+  const buy = direction === "buy";
+  type Hit = { time: number; index: number; price: number; level: number; swingTime: number };
+  const hits: Hit[] = [];
+
+  const entrySweep = m1[entrySweepIndex];
+  if (entrySweep && entrySweep.time >= anchorCloseSec) {
+    const taken = swingSweptBy(m1, m1Swings, direction, entrySweepIndex, true, anchorCloseSec);
+    if (taken) {
+      hits.push({
+        time: entrySweep.time,
+        index: entrySweepIndex,
+        price: buy ? entrySweep.low : entrySweep.high,
+        level: taken.price,
+        swingTime: taken.time,
+      });
+    }
+  }
+
+  for (let i = 0; i < m1.length; i++) {
+    if (m1[i].time < anchorCloseSec) continue;
+    if (i === entrySweepIndex) continue;
+    const taken = swingSweptBy(m1, m1Swings, direction, i, false, anchorCloseSec);
+    if (!taken) continue;
+    hits.push({
+      time: m1[i].time,
+      index: i,
+      price: buy ? m1[i].low : m1[i].high,
+      level: taken.price,
+      swingTime: taken.time,
+    });
+  }
+
+  for (let i = 0; i < m5.length; i++) {
+    const close = m5[i].time + 5 * 60;
+    if (close <= anchorCloseSec) continue;
+    if (m5[i].time < anchorCloseSec && close <= anchorCloseSec) continue;
+    // 5m candle must open at or after the anchor close so the sweep is after confirmation.
+    if (m5[i].time < anchorCloseSec) continue;
+    const taken = swingSweptBy(m5, m5Swings, direction, i, false, anchorCloseSec);
+    if (!taken) continue;
+    const idx = indexAtOrBefore(m1, m5[i].time);
+    if (idx < 0) continue;
+    hits.push({
+      time: m5[i].time,
+      index: idx,
+      price: buy ? m5[i].low : m5[i].high,
+      level: taken.price,
+      swingTime: taken.time,
+    });
+  }
+
+  if (!hits.length) return null;
+  hits.sort((a, b) => a.time - b.time || a.index - b.index);
+  // Prefer the earliest sweep that is at or before the 1m CISD confirmation, so the
+  // sequence is 15m/5m CISD -> IRL sweep -> 1m CISD. Fall back to a later internal sweep.
+  const beforeOrAt = hits.filter((h) => h.index <= entryConfirmIndex);
+  const chosen = beforeOrAt[0] ?? hits[0];
+  return {
+    index: chosen.index,
+    time: chosen.time,
+    price: chosen.price,
+    level: chosen.level,
+    swingTime: chosen.swingTime,
+  };
+}

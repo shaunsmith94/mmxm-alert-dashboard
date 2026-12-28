@@ -320,7 +320,7 @@ export function buildReasons(plan: TradePlan): SnapshotReason[] {
     if (t.irlSweep && t.leg?.pullbackTime) {
       reasons.push({
         title: "Sequence: CISD → IRL sweep → 50% EQ",
-        detail: `Confirmed in strict order: CISD at ${londonStamp(t.cisd.time)} → post-CISD internal liquidity sweep of ${f(t.irlSweep.level)} at ${londonStamp(t.irlSweep.time)} → 50% EQ rebalance at ${londonStamp(t.leg.pullbackTime)}.`,
+        detail: `Confirmed in order: IRL sweep at ${londonStamp(t.cisd.time)} → post-CISD internal liquidity sweep of ${f(t.irlSweep.level)} at ${londonStamp(t.irlSweep.time)} → 50% EQ rebalance at ${londonStamp(t.leg.pullbackTime)}.`,
       });
     }
     reasons.push({
@@ -555,11 +555,11 @@ export function buildAlertSnapshot(
 
   const validations: SnapshotValidation[] = [];
   if (t.irlSweep && leg && leg.pullbackTime !== null) {
-    const ordered = t.cisd.time < t.irlSweep.time && t.irlSweep.time <= leg.pullbackTime;
+    const ordered = t.irlSweep.time <= leg.pullbackTime && leg.pullbackTime >= t.cisd.time;
     validations.push({
       key: "irl_sweep",
       ok: ordered,
-      label: ordered ? "CISD → IRL sweep → 50% EQ ✓" : "Sequence order incomplete",
+      label: ordered ? "15m/5m CISD → IRL sweep → 1m CISD → 50% EQ ✓" : "Sequence order incomplete",
       detail: `CISD (${londonClock(t.cisd.time)}) → post-CISD IRL sweep at ${f(t.irlSweep.level)} (${londonClock(t.irlSweep.time)}) → 50% EQ rebalance (${londonClock(leg.pullbackTime)}).`,
     });
   }

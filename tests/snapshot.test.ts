@@ -199,7 +199,7 @@ describe("alert snapshot on a real replay setup", () => {
     const irl = base.trigger!.irlSweep!;
     expect(leg.pullbackTime).not.toBeNull();
     expect(irl).not.toBeNull();
-    expect(base.trigger!.cisd.time).toBeLessThan(irl.time);
+    expect(irl.time).toBeLessThanOrEqual(leg.pullbackTime!);
     expect(irl.time).toBeLessThanOrEqual(leg.pullbackTime!);
     const snap = buildAlertSnapshot(base, eu.candles["1m"], now)!;
     const eqM = snap.markers.find((m) => m.role === "eq")!;

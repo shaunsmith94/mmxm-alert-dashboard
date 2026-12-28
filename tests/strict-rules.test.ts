@@ -142,13 +142,50 @@ describe("Strict 15m confirmation (NO 5m-only shortcut)", () => {
 });
 
 describe("Strict sequence: CISD -> post-CISD IRL sweep -> 50% EQ rebalance", () => {
-  it("BLOCKS signal if CISD happened and price hit 50% EQ WITHOUT an internal liquidity sweep after CISD", () => {
+  it("FIRES when the IRL sweep is the 1m entry sweep after the 15m CISD, without a second swing after the 1m CISD", () => {
     const now = Date.UTC(2026, 11, 18, 16, 0, 0) / 1000;
     const book = makeBook("EUR/USD", now);
     const m1 = book.candles["1m"];
-    // In stampStrictBuyModel, the last 4 bars are:
-    //   -4: push high (peak), -3: IRL pivot low, -2: bounce, -1: IRL sweep + 50% EQ touch.
-    // Replace the last 3 bars with a single straight drop directly into 50% EQ with NO post-CISD IRL sweep!
+    const peakBar = m1[m1.length - 4];
+    const eqTouchBar = m1[m1.length - 1];
+    // Remove the post-1m-CISD internal swing and its sweep. The earlier sweep after the 15m CISD still counts.
+    book.candles["1m"] = [
+      ...m1.slice(0, m1.length - 3),
+      {
+        ...eqTouchBar,
+        time: peakBar.time + 60,
+        open: peakBar.close,
+        high: peakBar.close,
+        low: eqTouchBar.low,
+        close: eqTouchBar.close,
+      },
+    ];
+    const scan = scanPair(book, null, now);
+    expect(scan.setup).not.toBeNull();
+    const trig = scan.setup!.trigger!;
+    expect(trig.irlSweep).toBeTruthy();
+    expect(trig.irlSweep!.time).toBeLessThanOrEqual(trig.cisd.time);
+    expect(trig.leg?.pullbackTime).not.toBeNull();
+    expect(trig.leg!.pullbackTime!).toBeGreaterThanOrEqual(trig.cisd.time);
+  });
+
+  it("BLOCKS when no internal liquidity was swept after the 15m/5m CISD", () => {
+    const now = Date.UTC(2026, 11, 18, 16, 0, 0) / 1000;
+    const book = makeBook("EUR/USD", now);
+    const delay = (bars: typeof book.candles["15m"]) => {
+      const cisd0 = detectStandardCisd(bars, detectSwings(bars, "EUR/USD"), false)!;
+      const level = cisd0.level;
+      for (let i = cisd0.confirmIndex; i < bars.length - 1; i++) {
+        const c = bars[i];
+        const close = Math.min(c.close, level - 0.00005);
+        bars[i] = { ...c, close, open: Math.min(c.open, close - 0.00001), low: Math.min(c.low, close) };
+      }
+      const last = bars[bars.length - 1];
+      bars[bars.length - 1] = { ...last, close: level + 0.0002, high: Math.max(last.high, level + 0.0003), open: Math.min(last.open, level) };
+    };
+    delay(book.candles["15m"]);
+    delay(book.candles["5m"]);
+    const m1 = book.candles["1m"];
     const peakBar = m1[m1.length - 4];
     const eqTouchBar = m1[m1.length - 1];
     book.candles["1m"] = [
@@ -163,6 +200,7 @@ describe("Strict sequence: CISD -> post-CISD IRL sweep -> 50% EQ rebalance", () 
       },
     ];
     const scan = scanPair(book, null, now);
+    expect(scan.timeframes["15m"].cisd?.direction).toBe("buy");
     expect(scan.setup).toBeNull();
   });
 
@@ -190,8 +228,12 @@ describe("Strict sequence: CISD -> post-CISD IRL sweep -> 50% EQ rebalance", () 
     const trig = scan.setup!.trigger!;
     expect(trig.irlSweep).not.toBeNull();
     expect(trig.leg?.pullbackTime).not.toBeNull();
-    expect(trig.cisd.time).toBeLessThan(trig.irlSweep!.time);
+    // IRL sweep is allowed before the 1m CISD when it happened after the 15m/5m CISD.
     expect(trig.irlSweep!.time).toBeLessThanOrEqual(trig.leg!.pullbackTime!);
+    expect(trig.cisd.time).toBeLessThanOrEqual(trig.leg!.pullbackTime!);
+    const m15 = scan.timeframes["15m"];
+    const anchorOpen = m15.cisd?.confirmTime ?? book.candles["15m"][m15.turtleSoup!.sweepIndex].time;
+    expect(trig.irlSweep!.time).toBeGreaterThanOrEqual(anchorOpen);
 
     const snap = buildAlertSnapshot(scan.setup!, book.candles["1m"], now)!;
     expect(snap).not.toBeNull();
@@ -214,8 +256,12 @@ describe("Strict sequence: CISD -> post-CISD IRL sweep -> 50% EQ rebalance", () 
     expect(scan.setup!.direction).toBe("sell");
     const trig = scan.setup!.trigger!;
     expect(trig.irlSweep).not.toBeNull();
-    expect(trig.cisd.time).toBeLessThan(trig.irlSweep!.time);
+    // IRL sweep is allowed before the 1m CISD when it happened after the 15m/5m CISD.
     expect(trig.irlSweep!.time).toBeLessThanOrEqual(trig.leg!.pullbackTime!);
+    expect(trig.cisd.time).toBeLessThanOrEqual(trig.leg!.pullbackTime!);
+    const m15 = scan.timeframes["15m"];
+    const anchorOpen = m15.cisd?.confirmTime ?? book.candles["15m"][m15.turtleSoup!.sweepIndex].time;
+    expect(trig.irlSweep!.time).toBeGreaterThanOrEqual(anchorOpen);
   });
 });
 
@@ -435,14 +481,27 @@ describe("1H 50% EQ pullback-tap", () => {
     const scan = scanPair(book, null, now);
     expect(scan.setup).not.toBeNull();
     expect(scan.setup?.notes.some((n) => n.includes("1H 50% EQ rebalance"))).toBe(false);
-    expect(scan.setup?.notes).toContain("CISD → IRL sweep → 50% EQ");
+    expect(scan.setup?.notes).toContain("15m/5m CISD → IRL sweep → 1m CISD → 50% EQ");
     expect(scan.setup?.trigger?.irlSweep).toBeTruthy();
     expect(scan.setup?.trigger?.leg?.pullbackTime).not.toBeNull();
   });
 
-  it("still blocks when the 1m post-CISD IRL sweep is missing, even if 1H EQ is optional", () => {
+  it("still blocks when no IRL sweep occurred after the 15m/5m CISD, even if 1H EQ is optional", () => {
     const now2 = Date.UTC(2026, 11, 18, 16, 0, 0) / 1000;
     const book = makeBook("EUR/USD", now2);
+    const delay = (bars: typeof book.candles["15m"]) => {
+      const cisd0 = detectStandardCisd(bars, detectSwings(bars, "EUR/USD"), false)!;
+      const level = cisd0.level;
+      for (let i = cisd0.confirmIndex; i < bars.length - 1; i++) {
+        const c = bars[i];
+        const close = Math.min(c.close, level - 0.00005);
+        bars[i] = { ...c, close, open: Math.min(c.open, close - 0.00001), low: Math.min(c.low, close) };
+      }
+      const last = bars[bars.length - 1];
+      bars[bars.length - 1] = { ...last, close: level + 0.0002, high: Math.max(last.high, level + 0.0003), open: Math.min(last.open, level) };
+    };
+    delay(book.candles["15m"]);
+    delay(book.candles["5m"]);
     const m1 = book.candles["1m"];
     const peakBar = m1[m1.length - 4];
     const eqTouchBar = m1[m1.length - 1];
