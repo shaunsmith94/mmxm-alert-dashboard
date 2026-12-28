@@ -295,6 +295,7 @@ export interface WindowBackscanResult {
   nextTo: number | null;
   gateStats: Record<Pair, GateStats>;
   elapsedMs: number;
+  rejectedSamples: Array<{ atSec: number; pair: Pair; direction: string; grade: string; rr: number; entry: number; stop: number; partial: number; reason: string | null }>;
 }
 
 function emptyGateStats(): GateStats {
@@ -345,6 +346,7 @@ export function backscanWindow(
       nextTo: primary[0]?.time ? primary[0].time - 60 : null,
       gateStats,
       elapsedMs: Date.now() - started,
+      rejectedSamples: [],
     };
   }
 
@@ -379,6 +381,8 @@ export function backscanWindow(
   let scannedTo: number | null = null;
   let minutesScanned = 0;
   let found: HistoricalSetup | null = null;
+  const rejectedSamples: WindowBackscanResult["rejectedSamples"] = [];
+  const rejectedSeen = new Set<string>();
 
   for (let i = primary.length - 1; i >= minIndex; i--) {
     const t = primary[i].time;
@@ -451,7 +455,24 @@ export function backscanWindow(
         if (gotPb) g.hasEqPullback++;
         if (gotStop) g.stopOk++;
       }
-      if (scan.rejected) g.rrRejected++;
+      if (scan.rejected) {
+        g.rrRejected++;
+        const key = scan.rejected.id;
+        if (!rejectedSeen.has(key) && rejectedSamples.length < 12) {
+          rejectedSeen.add(key);
+          rejectedSamples.push({
+            atSec: t,
+            pair: scan.pair,
+            direction: scan.rejected.direction,
+            grade: scan.rejected.grade,
+            rr: scan.rejected.rr,
+            entry: scan.rejected.entry,
+            stop: scan.rejected.stop,
+            partial: scan.rejected.partial,
+            reason: scan.rejected.rejectedReason,
+          });
+        }
+      }
       if (scan.setup && scan.setup.rrOk && grades.includes(scan.setup.grade)) {
         g.validSetups++;
         if (!found) {
@@ -495,5 +516,6 @@ export function backscanWindow(
     nextTo,
     gateStats,
     elapsedMs: Date.now() - started,
+    rejectedSamples,
   };
 }
