@@ -1,9 +1,11 @@
 import { useEffect, useMemo, useRef, useState } from "react";
+import { isAlertEnabledPair } from "../../src/mmxm/types";
 import type { ChartPayload, CisdMode, DashboardState, Direction, Grade, Pair, PairScan, Session, Timeframe, TradePlan } from "../../src/mmxm/types";
 import { PAIRS, TIMEFRAMES } from "../../src/mmxm/types";
 import { fetchChart, fetchState, scanNow, sendTestTelegram } from "./api";
 import { AlertHistory } from "./AlertHistory";
 import { ChartPanel } from "./ChartPanel";
+import { AutoTradeCard } from "./AutoTradeCard";
 import { cisdLabel, px } from "./format";
 import { PLAYBOOK } from "./playbook";
 
@@ -48,6 +50,7 @@ function PairCard({
         {scan.session} · {scan.marketOpen ? "Market open" : "FX weekend / closed"}
       </div>
       <div className="sub source-label">{scan.sourceLabel}</div>
+      {!isAlertEnabledPair(scan.pair) && <div className="sub smt-only">SMT only (alerts muted)</div>}
       <div className="align">
         {TIMEFRAMES.map((tf) => (
           <span key={tf} className={`pill ${scan.alignment[tf]}`}>
@@ -205,6 +208,8 @@ export default function App() {
           Telegram {state?.telegramConfigured ? "configured" : "in-app only"}
         </span>
       </div>
+
+      <AutoTradeCard />
 
       <div className="grid">
         {(state?.pairs ?? []).map((scan) => (

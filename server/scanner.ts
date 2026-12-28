@@ -4,13 +4,14 @@ import { formatHeadsUp, formatPlan, scanMarket, type PairCandles } from "../src/
 import { sanitizeCandles } from "../src/mmxm/candles";
 import { buildAlertSnapshot, mergeLiveCandlesIntoSnapshot } from "../src/mmxm/snapshot";
 import { formatLondon, sessionAt } from "../src/mmxm/sessions";
-import { PAIRS } from "../src/mmxm/types";
+import { isAlertEnabledPair, PAIRS } from "../src/mmxm/types";
 import type { AlertRecord, AlertSnapshot, Candle, ChartPayload, DashboardState, Direction, Grade, HeadsUp, Pair, Timeframe, TradePlan } from "../src/mmxm/types";
 import { extendOandaHistory1m, loadBooks, loadOandaHistoryBooks, oandaConfigured, telegramConfigured } from "./feeds";
 import { findLatestHistoricalSetup, type HistoricalSetup } from "../src/mmxm/backscan";
 import { buildReplayBooks } from "../src/mmxm/replay";
 import { findBlockingActiveSetup, type PriorAlert } from "../src/mmxm/dedup";
 import { sendTelegram } from "./telegram";
+import { executeAutoTrade } from "./metaapi";
 
 const DATA_DIR = path.resolve(process.cwd(), "data");
 const ALERT_FILE = path.join(DATA_DIR, "alerts.json");
@@ -246,6 +247,8 @@ loadAlerts();
 loadHeadsUps();
 
 async function recordSetup(plan: TradePlan, candles1m: Candle[], nowSec: number): Promise<void> {
+  // Muted pairs (GBP/USD) are analysed for SMT only and never alert.
+  if (!isAlertEnabledPair(plan.pair)) return;
   const mk = moveKey(plan);
   if (seen.has(plan.id) || seenMoves.has(mk)) return;
   const check = shouldEmitAlert(plan, alerts, nowSec, candles1m);
@@ -275,10 +278,17 @@ async function recordSetup(plan: TradePlan, candles1m: Candle[], nowSec: number)
   };
   alerts = [...alerts, record];
   saveAlerts();
+  // Demo auto-execution (opt-in, EUR/USD only). Never blocks or breaks alerting.
+  try {
+    await executeAutoTrade(plan, { alertId: record.id });
+  } catch (err) {
+    console.error("autotrade hook failed", err);
+  }
 }
 
 
 async function recordHeadsUp(h: HeadsUp, candles1m: Candle[], nowSec: number, fullSetupOnScan: TradePlan | null): Promise<void> {
+  if (!isAlertEnabledPair(h.pair)) return;
   const check = shouldEmitHeadsUp(h, headsUps, alerts, nowSec, candles1m, fullSetupOnScan);
   if (!check.ok) return;
   const message = formatHeadsUp(h, PUBLIC_URL);
@@ -313,12 +323,12 @@ export async function runScan(): Promise<DashboardState> {
     for (const pair of pairs) {
       // Only alert on valid-RR setups from LIVE data while that market is open.
       // Demo/replay candles and the FX weekend close must never trigger Telegram.
-      if (pair.setup?.rrOk && pair.source === "LIVE" && pair.marketOpen === true) {
+      if (pair.setup?.rrOk && pair.source === "LIVE" && pair.marketOpen === true && isAlertEnabledPair(pair.pair)) {
         const book = booksCache.find((b) => b.pair === pair.pair);
         await recordSetup(pair.setup, book?.candles["1m"] ?? [], nowSec);
       }
       // Heads-up only when this scan has no full 1m setup for the pair (never both on the same scan).
-      if (!pair.setup?.rrOk && pair.headsUp && pair.source === "LIVE" && pair.marketOpen === true) {
+      if (!pair.setup?.rrOk && pair.headsUp && pair.source === "LIVE" && pair.marketOpen === true && isAlertEnabledPair(pair.pair)) {
         const book = booksCache.find((b) => b.pair === pair.pair);
         await recordHeadsUp(pair.headsUp, book?.candles["1m"] ?? [], nowSec, pair.setup);
       }

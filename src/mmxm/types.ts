@@ -1,6 +1,16 @@
 export const PAIRS = ["EUR/USD", "GBP/USD"] as const;
 export type Pair = (typeof PAIRS)[number];
 
+/**
+ * Pairs that may send live trade alerts and pre-entry heads-ups.
+ * GBP/USD is still fetched and analysed live, but only as the SMT confirmation pair for EUR/USD.
+ */
+export const ALERT_ENABLED_PAIRS: readonly Pair[] = ["EUR/USD"];
+
+export function isAlertEnabledPair(pair: Pair): boolean {
+  return ALERT_ENABLED_PAIRS.includes(pair);
+}
+
 export const TIMEFRAMES = ["4H", "1H", "15m", "5m", "1m"] as const;
 export type Timeframe = (typeof TIMEFRAMES)[number];
 

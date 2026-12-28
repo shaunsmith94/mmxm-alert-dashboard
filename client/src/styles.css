@@ -249,3 +249,16 @@ button { cursor: pointer; touch-action: manipulation; }
 .trade-pill.active { border-color: #1b7f90; color: #7fe3f2; }
 .trade-pill.good { border-color: #245c42; color: #3dd68c; }
 .trade-pill.bad { border-color: #6a3038; color: var(--sell); }
+
+.smt-only { color: var(--gold); font-weight: 600; }
+.autotrade {
+  background: var(--panel); border: 1px solid var(--line); border-radius: 16px;
+  padding: 12px; box-shadow: var(--shadow); margin-bottom: 14px;
+}
+.autotrade h2 { margin: 0; }
+.autotrade-head { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-bottom: 6px; }
+.autotrade .sub { margin-top: 4px; }
+.autotrade-actions { display: flex; flex-wrap: wrap; gap: 8px; margin-top: 10px; }
+.autotrade-actions .btn { flex: 1 1 160px; }
+.btn.danger { background: #3b1d22; border-color: #6a3038; }
+.autotrade-log { margin-top: 8px; border-top: 1px solid var(--line); padding-top: 6px; }

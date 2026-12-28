@@ -5,6 +5,7 @@ import { PAIRS, TIMEFRAMES, type Grade, type Pair, type Timeframe } from "../src
 import { backscanWindow, evaluatePostAlertOutcome } from "../src/mmxm/backscan";
 import { fetchOandaHistoryPage, loadOandaHistoryWindow, oandaConfigured } from "./feeds";
 import { getAlertSnapshot, getChart, getState, HistoricalTestError, runScan, sendTestAlert, startPolling } from "./scanner";
+import { getAutoTradeStatus, setAutoTradeEnabled, testAutoTradeConnection } from "./metaapi";
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const app = express();
@@ -95,6 +96,26 @@ app.post("/api/telegram/test", async (_req, res) => {
     }
     res.status(500).json({ error: err instanceof Error ? err.message : "Test alert failed" });
   }
+});
+
+// Demo auto-trade status + kill switch. Never returns METAAPI_TOKEN.
+app.get("/api/autotrade", async (_req, res) => {
+  res.json(await getAutoTradeStatus());
+});
+
+app.post("/api/autotrade/toggle", async (req, res) => {
+  const enabled = (req.body as { enabled?: unknown } | undefined)?.enabled;
+  if (typeof enabled !== "boolean") {
+    res.status(400).json({ error: "Body must be { enabled: boolean }" });
+    return;
+  }
+  setAutoTradeEnabled(enabled);
+  res.json(await getAutoTradeStatus());
+});
+
+// Read-only: checks the MetaApi connection, demo lock, balance and EURUSD symbol. Never places an order.
+app.post("/api/autotrade/test-connection", async (_req, res) => {
+  res.json(await testAutoTradeConnection());
 });
 
 const dist = path.resolve(__dirname, "../dist");
