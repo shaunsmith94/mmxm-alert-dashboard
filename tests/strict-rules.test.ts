@@ -401,7 +401,7 @@ describe("1H 50% EQ pullback-tap", () => {
     const scan = scanPair(book, null, now);
     expect(scan.price).toBeGreaterThan(eq);
     expect(scan.setup).not.toBeNull();
-    expect(scan.setup?.notes).toContain("1H 50% EQ rebalance");
+    expect(scan.setup?.notes.some((n) => n.includes("1H 50% EQ rebalance"))).toBe(true);
   });
 
   it("PASSES when a post-1H-CISD pullback tapped 1H EQ even if live price has displaced below EQ (SELL)", () => {
@@ -423,29 +423,38 @@ describe("1H 50% EQ pullback-tap", () => {
     const scan = scanPair(book, null, now);
     expect(scan.price).toBeLessThan(eq);
     expect(scan.setup).not.toBeNull();
-    expect(scan.setup?.notes).toContain("1H 50% EQ rebalance");
+    expect(scan.setup?.notes.some((n) => n.includes("1H 50% EQ rebalance"))).toBe(true);
   });
 
-  it("BLOCKS when no candle after the 1H CISD ever tapped 1H 50% EQ", () => {
+  it("does NOT block solely because no candle after the 1H CISD tapped 1H 50% EQ, if 1m CISD → IRL sweep → 50% EQ still holds", () => {
     const book = makeBook("EUR/USD", now);
-    const base = scanPair(book, null, now);
-    expect(base.setup).not.toBeNull();
-    const h1 = base.timeframes["1H"];
-    const eq = h1.equilibrium!.eq;
-    const confirmTime = h1.cisd!.confirmTime;
-    const lift = (c: Candle) => {
-      if (c.time < confirmTime) return c;
-      const floor = eq + 0.00015;
-      if (c.low >= floor) return c;
-      const shift = floor - c.low;
-      return { ...c, open: c.open + shift, high: c.high + shift, low: c.low + shift, close: c.close + shift };
-    };
-    // Keep the displacement above EQ on every timeframe after the 1H CISD, so nothing taps discount.
-    book.candles["1H"] = book.candles["1H"].map(lift);
-    book.candles["15m"] = book.candles["15m"].map(lift);
-    book.candles["5m"] = book.candles["5m"].map(lift);
-    book.candles["1m"] = book.candles["1m"].map(lift);
+    // Deepen the 1H sweep wick so 1H 50% EQ drops below the later pullback, without touching the 1m sequence.
+    book.candles["1H"][118] = { ...book.candles["1H"][118], low: book.candles["1H"][118].low - 0.008 };
     const scan = scanPair(book, null, now);
-    expect(scan.setup).toBeNull();
+    expect(scan.setup).not.toBeNull();
+    expect(scan.setup?.notes.some((n) => n.includes("1H 50% EQ rebalance"))).toBe(false);
+    expect(scan.setup?.notes).toContain("CISD → IRL sweep → 50% EQ");
+    expect(scan.setup?.trigger?.irlSweep).toBeTruthy();
+    expect(scan.setup?.trigger?.leg?.pullbackTime).not.toBeNull();
+  });
+
+  it("still blocks when the 1m post-CISD IRL sweep is missing, even if 1H EQ is optional", () => {
+    const now2 = Date.UTC(2026, 11, 18, 16, 0, 0) / 1000;
+    const book = makeBook("EUR/USD", now2);
+    const m1 = book.candles["1m"];
+    const peakBar = m1[m1.length - 4];
+    const eqTouchBar = m1[m1.length - 1];
+    book.candles["1m"] = [
+      ...m1.slice(0, m1.length - 3),
+      {
+        ...eqTouchBar,
+        time: peakBar.time + 60,
+        open: peakBar.close,
+        high: peakBar.close,
+        low: eqTouchBar.low,
+        close: eqTouchBar.close,
+      },
+    ];
+    expect(scanPair(book, null, now2).setup).toBeNull();
   });
 });

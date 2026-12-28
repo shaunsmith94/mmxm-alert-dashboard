@@ -168,6 +168,24 @@ function candidateCisds(
  * tapped 1H 50% EQ (BUY: low <= EQ, SELL: high >= EQ), OR live price is currently inside 1H EQ.
  * The model is void if price has already reached/swept the 1H DOL after that confirmation.
  */
+
+/** True when price has already reached/swept the 1H DOL after the 1H CISD confirmation. */
+export function reached1hDol(
+  state1h: TimeframeState,
+  direction: Direction,
+  h1Candles: Candle[],
+  m15Candles: Candle[],
+  m1Candles: Candle[] = [],
+): boolean {
+  if (!state1h.cisd) return false;
+  const dol = originDol(state1h, direction);
+  if (dol === null) return false;
+  const confirmTime = state1h.cisd.confirmTime;
+  const buy = direction === "buy";
+  const reached = (c: Candle) => c.time > confirmTime && (buy ? c.high >= dol : c.low <= dol);
+  return h1Candles.some(reached) || m15Candles.some(reached) || m1Candles.some(reached);
+}
+
 export function rebalancedTo1hEq(
   state1h: TimeframeState,
   livePrice: number,
@@ -236,6 +254,7 @@ function buildPlan(args: {
   h1Candles: Candle[];
   m15Note: string | null;
   smt: SmtEvent | null;
+  h1EqTapped?: boolean;
 }): TradePlan | null {
   const sweepIndex = args.cisd.sweepIndex;
   const cisd = args.cisd;
@@ -323,12 +342,13 @@ function buildPlan(args: {
 
   // Honest grading & notes: only badge "1m iFVG" and boost grade when the actual entry gap is inverted.
   const entryIsIfvg = gap.inverted;
-  const grade = gradeSetup({
+  let grade = gradeSetup({
     entryIsIfvg,
     smt: args.smt,
     direction: args.direction,
     alignedCount: args.alignedCount,
   });
+  // Optional 1H 50% EQ tap is logged as confluence. It does not award A++ unless the entry gap is inverted.
   const notes = [
     ...args.notes,
     "CISD → IRL sweep → 50% EQ",
@@ -440,13 +460,14 @@ export function scanPair(
     }
 
     const rebalanced = rebalancedTo1hEq(h1, price, draw, data.candles["1H"], data.candles["15m"], data.candles["1m"]);
+    const dolAlreadyHit = reached1hDol(h1, draw, data.candles["1H"], data.candles["15m"], data.candles["1m"]);
     const m1Candidates = candidateCisds(m1, data.pair, smt).filter((c) => c.cisd.direction === draw);
     const alignedCount = TIMEFRAMES.filter((tf) => timeframes[tf].alignment === draw).length;
     const preferLagging = Boolean(smt && data.pair === smt.laggingPair);
     const notes: string[] = [];
     if (h4Poi) notes.push("4H FVG POI");
     if (h1.cisd) notes.push("1H ERL sweep + CISD");
-    if (rebalanced) notes.push("1H 50% EQ rebalance");
+    if (rebalanced) notes.push("1H 50% EQ rebalance (optional confluence)");
     if (clean15Soup) notes.push("15m Turtle Soup");
     if (m15.cisd?.direction === draw) notes.push("15m aligned CISD");
     if (preferLagging) notes.push("Lagging SMT pair");
@@ -466,7 +487,7 @@ export function scanPair(
     const minAlign = alignment["1H"] === draw && (alignment["15m"] === draw || clean15Soup);
     if (
       h4Poi &&
-      rebalanced &&
+      !dolAlreadyHit &&
       m15Aligned &&
       minAlign &&
       roadblock !== "blocked" &&
@@ -489,6 +510,7 @@ export function scanPair(
           h1Candles: data.candles["1H"],
           smt,
           m15Note: m15Parts.length ? "15m confirmation: " + m15Parts.join(", ") : null,
+          h1EqTapped: rebalanced,
         });
         if (plan) {
           if (plan.rrOk) {
