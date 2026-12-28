@@ -1,4 +1,4 @@
-import { detectStandardCisd, detectEarlySmtCisd, detectStructuralCisd, detectMss } from "./cisd";
+import { detectStandardCisd, detectEarlySmtCisd, detectStructuralCisd, detectMss, detectOrderFlowCisd } from "./cisd";
 import { currentLegEquilibrium } from "./equilibrium";
 import { pipSize } from "./candles";
 import { detectFvgs } from "./fvg";
@@ -63,7 +63,14 @@ export function analyzeTimeframe(
   const equilibrium = currentLegEquilibrium(candles, swings);
   const requireErl = timeframe === "4H" || timeframe === "1H";
   const maxAgeBars = timeframe === "1H" ? 16 : undefined;
-  const cisd = detectStandardCisd(candles, swings, requireErl, maxAgeBars);
+  const strictCisd = detectStandardCisd(candles, swings, requireErl, maxAgeBars);
+  // 1H: keep a strict ERL-sweep CISD unless a newer order-flow displacement CISD has confirmed.
+  // 5m: the same displacement CISD lets a close through the opposing series count after a session high/low.
+  let cisd = strictCisd;
+  if (timeframe === "1H" || timeframe === "5m") {
+    const flow = detectOrderFlowCisd(candles, swings, timeframe === "1H" ? 16 : undefined, timeframe === "1H");
+    if (flow && (!strictCisd || flow.confirmIndex > strictCisd.confirmIndex)) cisd = flow;
+  }
   let earlySmtCisd = null;
   let structuralCisd = null;
   if (smt && pair === smt.laggingPair) {

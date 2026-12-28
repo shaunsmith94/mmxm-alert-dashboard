@@ -1,4 +1,5 @@
 import { analyzeTimeframe, htfDrawFrom1h, originDol } from "./analyze";
+import { detectStandardCisd } from "./cisd";
 import { formatPrice } from "./candles";
 import { executionAnchorClose, findIrlSweepAfterAnchor, findPostCisdIrlSweep } from "./cisd";
 import { computeCurrentLeg, inDiscount, inPremium } from "./equilibrium";
@@ -289,8 +290,7 @@ function buildPlan(args: {
   // Never allow same-bar sweep + CISD.
   if (cisd.confirmIndex <= sweepIndex) return null;
 
-  const gap = pickEntryGap(args.m1, args.direction, sweepIndex, cisd.confirmIndex);
-  if (!gap) return null;
+  let gap = pickEntryGap(args.m1, args.direction, sweepIndex, cisd.confirmIndex);
 
   const eq = args.h1.equilibrium;
   const livePrice = args.m1.lastPrice;
@@ -299,9 +299,6 @@ function buildPlan(args: {
   // Do not require live price or the entry midpoint to still sit inside 1H EQ after displacement.
 
   const buy = args.direction === "buy";
-  const entryLow = gap.bottom;
-  const entryHigh = gap.top;
-  const entry = (gap.bottom + gap.top) / 2;
 
   const protectedSwing =
     cisd.protectedSwing ??
@@ -347,19 +344,78 @@ function buildPlan(args: {
   }
   if (!irlSweep) return null;
 
+  // Displacement after a post-CISD IRL sweep can leave a small 1m FVG that the
+  // default minimum gap filters out. EUR/USD 07:01 bearish gap 1.06906-1.06910 is that entry.
+  if (irlSweep.index > cisd.confirmIndex) {
+    const wanted = args.direction === "buy" ? "bullish" : "bearish";
+    const candles = args.m1Candles;
+    let best: FairValueGap | null = null;
+    for (let i = Math.max(2, irlSweep.index); i < candles.length; i++) {
+      const c1 = candles[i - 2];
+      const c3 = candles[i];
+      if (wanted === "bearish" && c1.low > c3.high) {
+        best = {
+          id: "bear-irl-" + candles[i - 1].time,
+          direction: "bearish",
+          top: c1.low,
+          bottom: c3.high,
+          startIndex: i - 2,
+          endIndex: i,
+          startTime: candles[i - 1].time,
+          inverted: false,
+          invertedIndex: null,
+          invertedTime: null,
+          active: true,
+        };
+      } else if (wanted === "bullish" && c1.high < c3.low) {
+        best = {
+          id: "bull-irl-" + candles[i - 1].time,
+          direction: "bullish",
+          top: c3.low,
+          bottom: c1.high,
+          startIndex: i - 2,
+          endIndex: i,
+          startTime: candles[i - 1].time,
+          inverted: false,
+          invertedIndex: null,
+          invertedTime: null,
+          active: true,
+        };
+      }
+    }
+    if (best) gap = best;
+  }
+  if (!gap) return null;
+  const entryLow = gap.bottom;
+  const entryHigh = gap.top;
+  const entry = (gap.bottom + gap.top) / 2;
+
   const pullbackGate = irlSweep.index > cisd.confirmIndex ? irlSweep.index : cisd.confirmIndex + 1;
+  // When the IRL sweep prints after the 1m CISD, the execution leg is that sweep
+  // extreme to the displacement that follows it, not the earlier 1m sweep high/low.
+  const legSweepIndex = irlSweep.index > cisd.confirmIndex ? irlSweep.index : sweepIndex;
+  const legConfirmIndex = irlSweep.index > cisd.confirmIndex ? irlSweep.index : cisd.confirmIndex;
   const currentLeg = computeCurrentLeg(
     args.m1Candles,
     args.direction,
-    sweepIndex,
-    cisd.confirmIndex,
+    legSweepIndex,
+    legConfirmIndex,
     pullbackGate,
   );
   if (!currentLeg || currentLeg.pullbackTime === null) return null;
   if (currentLeg.pullbackTime < irlSweep.time) return null;
 
   const buffer = Math.abs(entry) * 0.00008;
-  const stop = buy ? sweepExtreme - buffer : sweepExtreme + buffer;
+  // If the internal sweep after the 1m CISD is the manipulation extreme, protect beyond that wick
+  // (Jay EUR/USD short: SL 1.06956 just beyond the 07:00 sweep high 1.06955).
+  let stopExtreme = sweepExtreme;
+  if (irlSweep.index > cisd.confirmIndex) {
+    const fromIrl = args.m1Candles.slice(irlSweep.index);
+    stopExtreme = buy
+      ? Math.min(...fromIrl.map((c) => c.low))
+      : Math.max(...fromIrl.map((c) => c.high));
+  }
+  const stop = buy ? stopExtreme - buffer : stopExtreme + buffer;
   if (buy && !(stop < entryLow)) return null;
   if (!buy && !(stop > entryHigh)) return null;
   if (Math.abs(entry - stop) < MIN_STOP[args.pair]) return null;
@@ -491,7 +547,7 @@ export function scanPair(
 
   if (!stayOut && draw) {
     const clean15Soup = Boolean(m15.turtleSoup && m15.turtleSoup.direction === draw);
-    // Strict 15m confirmation: require aligned 15m CISD/SMT-CISD or clean 15m Turtle Soup (NO 5m-only shortcut).
+    // 15m confirmation, or 1H + 5m minimum alignment when 5m has an aligned CISD.
     const m15Aligned =
       m15.cisd?.direction === draw ||
       clean15Soup ||
@@ -501,12 +557,21 @@ export function scanPair(
           (m15.earlySmtCisd?.direction === draw || m15.structuralCisd?.direction === draw),
       );
 
+    const m5Aligned =
+      m5.cisd?.direction === draw ||
+      Boolean(
+        smt &&
+          smt.direction === draw &&
+          (m5.earlySmtCisd?.direction === draw || m5.structuralCisd?.direction === draw),
+      );
+    const confirmationOk = m15Aligned || m5Aligned;
+
     const rb = fiveMinuteRoadblock(m5, draw, clean15Soup);
     roadblock = rb.roadblock;
     roadblockReason = rb.reason;
 
-    if (!m15Aligned) {
-      roadblockReason = "Waiting for 15m aligned model or 15m Turtle Soup";
+    if (!confirmationOk) {
+      roadblockReason = "Waiting for 15m aligned model, 15m Turtle Soup, or 5m aligned CISD";
     }
 
     const rebalanced = rebalancedTo1hEq(h1, price, draw, data.candles["1H"], data.candles["15m"], data.candles["1m"]);
@@ -516,10 +581,15 @@ export function scanPair(
     const preferLagging = Boolean(smt && data.pair === smt.laggingPair);
     const notes: string[] = [];
     if (h4Poi) notes.push("4H FVG POI");
-    if (h1.cisd) notes.push("1H ERL sweep + CISD");
+    if (h1.cisd) {
+      const strictH1 = detectStandardCisd(data.candles["1H"], h1.swings, true, 16);
+      const erlAnchor = Boolean(strictH1 && strictH1.direction === h1.cisd.direction && strictH1.confirmIndex === h1.cisd.confirmIndex);
+      notes.push(erlAnchor ? "1H ERL sweep + CISD" : "1H order-flow CISD");
+    }
     if (rebalanced) notes.push("1H 50% EQ rebalance (optional confluence)");
     if (clean15Soup) notes.push("15m Turtle Soup");
     if (m15.cisd?.direction === draw) notes.push("15m aligned CISD");
+    if (!m15Aligned && m5Aligned) notes.push("1H + 5m alignment");
     if (preferLagging) notes.push("Lagging SMT pair");
 
     const m15Parts: string[] = [];
@@ -534,10 +604,10 @@ export function scanPair(
     }
     m15Parts.push(rb.reason);
 
-    const minAlign = alignment["1H"] === draw && (alignment["15m"] === draw || clean15Soup);
+    const minAlign = alignment["1H"] === draw && (alignment["15m"] === draw || clean15Soup || m5Aligned);
     if (
       !dolAlreadyHit &&
-      m15Aligned &&
+      confirmationOk &&
       minAlign &&
       roadblock !== "blocked" &&
       m1Candidates.length > 0

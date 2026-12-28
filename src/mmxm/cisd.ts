@@ -87,6 +87,31 @@ function findSweep(
   return null;
 }
 
+function findSweeps(
+  candles: Candle[],
+  swings: Swing[],
+  kind: "high" | "low",
+  requireErl = false,
+  lookback = 180,
+): Array<{ sweepIndex: number; swing: Swing }> {
+  const start = Math.max(0, candles.length - lookback);
+  const out: Array<{ sweepIndex: number; swing: Swing }> = [];
+  for (let i = candles.length - 1; i >= start; i--) {
+    for (let sIdx = swings.length - 1; sIdx >= 0; sIdx--) {
+      const swing = swings[sIdx];
+      if (swing.index >= i) continue;
+      if (swing.kind !== kind) continue;
+      if (requireErl && swing.range !== "ERL") continue;
+      const swept = kind === "high" ? sweptHigh(candles[i], swing.price) : sweptLow(candles[i], swing.price);
+      if (!swept) continue;
+      if (!isFreshBreak(candles, swing, i)) continue;
+      out.push({ sweepIndex: i, swing });
+      break;
+    }
+  }
+  return out;
+}
+
 /**
  * Standard CISD:
  * Bearish: fresh sweep of buy-side -> displacement & body close (on a later bar) below last up-closed series.
@@ -99,6 +124,7 @@ export function detectStandardCisd(
   swings: Swing[],
   requireErl = false,
   maxAgeBars?: number,
+  holdUntilProtectedBreak = false,
 ): CisdEvent | null {
   const buySweep = findSweep(candles, swings, "high", requireErl);
   const sellSweep = findSweep(candles, swings, "low", requireErl);
@@ -151,6 +177,57 @@ export function detectStandardCisd(
           seriesStart: series.start,
           seriesEnd: series.end,
         });
+      }
+    }
+  }
+
+  if (!candidates.some((c) => c.direction === "sell")) {
+    for (const sweep of (candidates.some((c) => c.direction === "sell") ? [] : findSweeps(candles, swings, "high", requireErl, 40).slice(1, 4))) {
+      const series = lastSeriesBefore(candles, sweep.sweepIndex, "bullish");
+      if (!series) continue;
+      const confirm = confirmClose(candles, sweep.sweepIndex + 1, "sell", series.level);
+      if (
+        confirm !== null &&
+        !isCisdInvalidated(candles, "sell", sweep.sweepIndex, confirm) &&
+        (maxAgeBars === undefined || candles.length - 1 - confirm <= maxAgeBars)
+      ) {
+        candidates.push({
+          mode: "standard",
+          direction: "sell",
+          sweepIndex: sweep.sweepIndex,
+          confirmIndex: confirm,
+          confirmTime: candles[confirm].time,
+          level: series.level,
+          protectedSwing: sweep.swing.price,
+          seriesStart: series.start,
+          seriesEnd: series.end,
+        });
+        break;
+      }
+    }
+  }
+  if (!candidates.some((c) => c.direction === "buy")) {
+    for (const sweep of (candidates.some((c) => c.direction === "buy") ? [] : findSweeps(candles, swings, "low", requireErl, 40).slice(1, 4))) {
+      const series = lastSeriesBefore(candles, sweep.sweepIndex, "bearish");
+      if (!series) continue;
+      const confirm = confirmClose(candles, sweep.sweepIndex + 1, "buy", series.level);
+      if (
+        confirm !== null &&
+        !isCisdInvalidated(candles, "buy", sweep.sweepIndex, confirm) &&
+        (maxAgeBars === undefined || candles.length - 1 - confirm <= maxAgeBars)
+      ) {
+        candidates.push({
+          mode: "standard",
+          direction: "buy",
+          sweepIndex: sweep.sweepIndex,
+          confirmIndex: confirm,
+          confirmTime: candles[confirm].time,
+          level: series.level,
+          protectedSwing: sweep.swing.price,
+          seriesStart: series.start,
+          seriesEnd: series.end,
+        });
+        break;
       }
     }
   }
@@ -390,6 +467,35 @@ export function findIrlSweepAfterAnchor(
   type Hit = { time: number; index: number; price: number; level: number; swingTime: number };
   const hits: Hit[] = [];
 
+
+  // A pullback high/low that is not a detected swing still counts when a later candle
+  // trades through it after the 15m/5m anchor (EUR/USD 07:00 high 1.06955 through the 06:59 high).
+  const pullbackSweep = (i: number): { price: number; time: number } | null => {
+    if (i < 2) return null;
+    const buy = direction === "buy";
+    let extremeIdx = -1;
+    for (let k = i - 1; k >= Math.max(1, i - 30); k--) {
+      if (m1[k].time < anchorCloseSec) break;
+      // Sell: pullback starts at a pivot low, then bounces into an internal high.
+      // Buy: pullback starts at a pivot high, then dips into an internal low.
+      const pivot = buy
+        ? m1[k].high > m1[k - 1].high && m1[k].high >= m1[k + 1].high
+        : m1[k].low < m1[k - 1].low && m1[k].low <= m1[k + 1].low;
+      if (pivot) { extremeIdx = k; break; }
+    }
+    if (extremeIdx < 0) return null;
+    let refIdx = -1;
+    for (let k = extremeIdx + 1; k < i; k++) {
+      if (refIdx < 0) refIdx = k;
+      else if (buy ? m1[k].low < m1[refIdx].low : m1[k].high > m1[refIdx].high) refIdx = k;
+    }
+    if (refIdx < 0) return null;
+    const ref = m1[refIdx];
+    const swept = buy ? m1[i].low < ref.low : m1[i].high > ref.high;
+    if (!swept) return null;
+    return { price: buy ? ref.low : ref.high, time: ref.time };
+  };
+
   const entrySweep = m1[entrySweepIndex];
   if (entrySweep && entrySweep.time >= anchorCloseSec) {
     const taken = swingSweptBy(m1, m1Swings, direction, entrySweepIndex, true, anchorCloseSec);
@@ -407,7 +513,7 @@ export function findIrlSweepAfterAnchor(
   for (let i = 0; i < m1.length; i++) {
     if (m1[i].time < anchorCloseSec) continue;
     if (i === entrySweepIndex) continue;
-    const taken = swingSweptBy(m1, m1Swings, direction, i, false, anchorCloseSec);
+    const taken = swingSweptBy(m1, m1Swings, direction, i, false, anchorCloseSec) ?? pullbackSweep(i);
     if (!taken) continue;
     hits.push({
       time: m1[i].time,
@@ -450,4 +556,72 @@ export function findIrlSweepAfterAnchor(
     level: chosen.level,
     swingTime: chosen.swingTime,
   };
+}
+
+
+/**
+ * Order-flow / displacement CISD.
+ * A recent swing high or low (ERL, internal, or session extreme) followed by a body close
+ * beyond the last opposing closed-candle series. Unlike the strict 1H detector, the swing
+ * itself does not have to sweep an earlier external swing.
+ */
+export function detectOrderFlowCisd(
+  candles: Candle[],
+  swings: Swing[],
+  maxAgeBars?: number,
+  holdUntilProtectedBreak = false,
+): CisdEvent | null {
+  if (candles.length < 4) return null;
+  const candidates: CisdEvent[] = [];
+
+  const consider = (direction: Direction) => {
+    const kind: "high" | "low" = direction === "sell" ? "high" : "low";
+    const recent = swings.filter((s) => s.kind === kind && s.index < candles.length - 1);
+    for (let n = recent.length - 1; n >= 0 && n >= recent.length - 8; n--) {
+      const swing = recent[n];
+      const series = lastSeriesBefore(
+        candles,
+        swing.index + 1,
+        direction === "sell" ? "bullish" : "bearish",
+      );
+      if (!series) continue;
+      // Order-flow CISD closes through the last opposing candle of that series
+      // (5m 06:50 close 1.06927 below the 06:35 up-candle low 1.06928), not the
+      // lowest low of a long opposing run.
+      const lastOpp = candles[series.end];
+      const level = direction === "sell" ? lastOpp.low : lastOpp.high;
+      const confirm = confirmClose(candles, swing.index + 1, direction, level);
+      if (confirm === null || confirm <= swing.index) continue;
+      if (isCisdInvalidated(candles, direction, swing.index, confirm)) continue;
+      if (maxAgeBars !== undefined && candles.length - 1 - confirm > maxAgeBars) continue;
+      candidates.push({
+        mode: "standard",
+        direction,
+        sweepIndex: swing.index,
+        confirmIndex: confirm,
+        confirmTime: candles[confirm].time,
+        level,
+        protectedSwing: direction === "sell" ? candles[swing.index].high : candles[swing.index].low,
+        seriesStart: series.start,
+        seriesEnd: series.end,
+      });
+      break;
+    }
+  };
+  consider("sell");
+  consider("buy");
+  if (!candidates.length) return null;
+  const sell = candidates.find((c) => c.direction === "sell") ?? null;
+  const buy = candidates.find((c) => c.direction === "buy") ?? null;
+  if (!sell) return buy;
+  if (!buy) return sell;
+  const later = buy.confirmIndex >= sell.confirmIndex ? buy : sell;
+  const earlier = later === buy ? sell : buy;
+  // A pullback can print an opposite order-flow CISD without closing through the
+  // active model's protected swing. Keep the earlier bias until that swing is closed through.
+  if (!holdUntilProtectedBreak) return later;
+  const broke = later.direction === "buy"
+    ? candles.slice(earlier.confirmIndex + 1).some((c) => c.close > earlier.protectedSwing)
+    : candles.slice(earlier.confirmIndex + 1).some((c) => c.close < earlier.protectedSwing);
+  return broke ? later : earlier;
 }
