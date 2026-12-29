@@ -9,7 +9,7 @@ import type { AlertRecord, AlertSnapshot, Candle, ChartPayload, DashboardState, 
 import { extendOandaHistory1m, loadBooks, loadOandaHistoryBooks, oandaConfigured, telegramConfigured } from "./feeds";
 import { findLatestHistoricalSetup, type HistoricalSetup } from "../src/mmxm/backscan";
 import { buildReplayBooks } from "../src/mmxm/replay";
-import { findBlockingActiveSetup, type PriorAlert } from "../src/mmxm/dedup";
+import { evaluatePriorAlert, findBlockingActiveSetup, type HigherTimeframeCandles, type PriorAlert } from "../src/mmxm/dedup";
 import { sendTelegram } from "./telegram";
 import { executeAutoTrade } from "./metaapi";
 
@@ -55,6 +55,9 @@ export function priorAlertsOf(existing: AlertRecord[]): PriorAlert[] {
     direction: a.direction,
     setup: a.setup,
     test: isTestAlert(a),
+    ...(a.resolution ? { resolution: a.resolution } : {}),
+    ...(a.dedupCheckpoint ? { dedupCheckpoint: a.dedupCheckpoint } : {}),
+    ...(a.snapshot ? { initialCandles: a.snapshot.candles } : {}),
   }));
 }
 
@@ -68,6 +71,7 @@ export function shouldEmitAlert(
    * the 45m cooldown and even if the 1H model label changed.
    */
   candles1m?: readonly Candle[],
+  higher?: HigherTimeframeCandles,
 ): { ok: boolean; reason?: "duplicate_id" | "same_1h_model" | "cooldown" | "active_setup" } {
   const live = existing.filter((a) => !isTestAlert(a) && isSupportedPair(a.pair));
   if (live.some((a) => a.id === plan.id || a.setup?.id === plan.id)) {
@@ -86,7 +90,7 @@ export function shouldEmitAlert(
   if (recentSameDir) {
     return { ok: false, reason: "cooldown" };
   }
-  if (candles1m && findBlockingActiveSetup(plan, priorAlertsOf(live), candles1m, nowSec).active) {
+  if (candles1m && findBlockingActiveSetup(plan, priorAlertsOf(live), candles1m, nowSec, { higher }).active) {
     return { ok: false, reason: "active_setup" };
   }
   return { ok: true };
@@ -133,6 +137,7 @@ export function shouldEmitHeadsUp(
   nowSec: number,
   candles1m: readonly Candle[],
   fullSetupOnScan: TradePlan | null,
+  higher?: HigherTimeframeCandles,
 ): { ok: boolean; reason?: "full_setup" | "already_sent" | "same_move" | "cooldown" | "active_setup" | "entry_already_alerted" } {
   if (fullSetupOnScan?.rrOk) return { ok: false, reason: "full_setup" };
   const key = headsUpKey(h);
@@ -149,7 +154,7 @@ export function shouldEmitHeadsUp(
   const live = realAlerts.filter((a) => !isTestAlert(a) && isSupportedPair(a.pair) && a.setup);
   if (live.some((a) => a.setup && moveKey(a.setup) === mk)) return { ok: false, reason: "entry_already_alerted" };
   const stub = { id: h.id, pair: h.pair, direction: h.direction, dol: h.dol } as TradePlan;
-  if (findBlockingActiveSetup(stub, priorAlertsOf(live), candles1m, nowSec).active) {
+  if (findBlockingActiveSetup(stub, priorAlertsOf(live), candles1m, nowSec, { higher }).active) {
     return { ok: false, reason: "active_setup" };
   }
   return { ok: true };
@@ -202,7 +207,31 @@ function loadAlerts(): void {
 function saveAlerts(): void {
   fs.mkdirSync(DATA_DIR, { recursive: true });
   alerts = capAlerts(alerts.filter((a) => isSupportedPair(a.pair)));
-  fs.writeFileSync(ALERT_FILE, JSON.stringify(alerts));
+  const tmp = ALERT_FILE + ".tmp";
+  fs.writeFileSync(tmp, JSON.stringify(alerts));
+  fs.renameSync(tmp, ALERT_FILE);
+}
+
+/** Update stored alerts once per scan, before checking for new alerts. Only LIVE data may change saved state. */
+export function updateAlertResolutions(existing: AlertRecord[], books: readonly PairCandles[], nowSec: number): AlertRecord[] {
+  let changed = false;
+  const updated = existing.map((a) => {
+    if (isTestAlert(a) || !a.setup || !isSupportedPair(a.pair) || a.createdAt > nowSec || a.resolution) return a;
+    const book = books.find((b) => b.pair === a.pair);
+    if (!book || book.source !== "LIVE") return a;
+    const result = evaluatePriorAlert(priorAlertsOf([a])[0], book.candles["1m"] ?? [], nowSec, book.candles);
+    if (result.resolution) {
+      changed = true;
+      const { dedupCheckpoint: _drop, ...rest } = a;
+      return { ...rest, resolution: result.resolution };
+    }
+    if (result.checkpoint && result.checkpoint.until !== a.dedupCheckpoint?.until) {
+      changed = true;
+      return { ...a, dedupCheckpoint: result.checkpoint };
+    }
+    return a;
+  });
+  return changed ? updated : existing;
 }
 
 function capAlerts(list: AlertRecord[]): AlertRecord[] {
@@ -246,12 +275,12 @@ export function getAlertSnapshot(id: string, mode: "live" | "snapshot" = "live")
 loadAlerts();
 loadHeadsUps();
 
-async function recordSetup(plan: TradePlan, candles1m: Candle[], nowSec: number): Promise<void> {
+async function recordSetup(plan: TradePlan, candles1m: Candle[], nowSec: number, higher?: HigherTimeframeCandles): Promise<void> {
   // Muted pairs (GBP/USD) are analysed for SMT only and never alert.
   if (!isAlertEnabledPair(plan.pair)) return;
   const mk = moveKey(plan);
   if (seen.has(plan.id) || seenMoves.has(mk)) return;
-  const check = shouldEmitAlert(plan, alerts, nowSec, candles1m);
+  const check = shouldEmitAlert(plan, alerts, nowSec, candles1m, higher);
   if (!check.ok) return;
   seen.add(plan.id);
   seenMoves.add(mk);
@@ -287,9 +316,9 @@ async function recordSetup(plan: TradePlan, candles1m: Candle[], nowSec: number)
 }
 
 
-async function recordHeadsUp(h: HeadsUp, candles1m: Candle[], nowSec: number, fullSetupOnScan: TradePlan | null): Promise<void> {
+async function recordHeadsUp(h: HeadsUp, candles1m: Candle[], nowSec: number, fullSetupOnScan: TradePlan | null, higher?: HigherTimeframeCandles): Promise<void> {
   if (!isAlertEnabledPair(h.pair)) return;
-  const check = shouldEmitHeadsUp(h, headsUps, alerts, nowSec, candles1m, fullSetupOnScan);
+  const check = shouldEmitHeadsUp(h, headsUps, alerts, nowSec, candles1m, fullSetupOnScan, higher);
   if (!check.ok) return;
   const message = formatHeadsUp(h, PUBLIC_URL);
   // Record before sending so a slow Telegram call can never double-send on the next scan.
@@ -320,17 +349,26 @@ export async function runScan(): Promise<DashboardState> {
     const nowSec = Math.floor(Date.now() / 1000);
     booksCache = await loadBooks(nowSec);
     const { pairs } = scanMarket(booksCache, nowSec);
+    const updatedAlerts = updateAlertResolutions(alerts, booksCache, nowSec);
+    if (updatedAlerts !== alerts) {
+      alerts = updatedAlerts;
+      try {
+        saveAlerts();
+      } catch (err) {
+        console.error("alert resolution save failed", err);
+      }
+    }
     for (const pair of pairs) {
       // Only alert on valid-RR setups from LIVE data while that market is open.
       // Demo/replay candles and the FX weekend close must never trigger Telegram.
       if (pair.setup?.rrOk && pair.source === "LIVE" && pair.marketOpen === true && isAlertEnabledPair(pair.pair)) {
         const book = booksCache.find((b) => b.pair === pair.pair);
-        await recordSetup(pair.setup, book?.candles["1m"] ?? [], nowSec);
+        await recordSetup(pair.setup, book?.candles["1m"] ?? [], nowSec, book?.candles);
       }
       // Heads-up only when this scan has no full 1m setup for the pair (never both on the same scan).
       if (!pair.setup?.rrOk && pair.headsUp && pair.source === "LIVE" && pair.marketOpen === true && isAlertEnabledPair(pair.pair)) {
         const book = booksCache.find((b) => b.pair === pair.pair);
-        await recordHeadsUp(pair.headsUp, book?.candles["1m"] ?? [], nowSec, pair.setup);
+        await recordHeadsUp(pair.headsUp, book?.candles["1m"] ?? [], nowSec, pair.setup, book?.candles);
       }
     }
     lastScanAt = nowSec;

@@ -415,6 +415,10 @@ export interface AlertRecord {
   message: string;
   telegram: "sent" | "skipped" | "failed" | "test";
   setup: TradePlan | null;
+  /** Persistent active-setup resolution used by the duplicate filter. */
+  resolution?: import("./dedup").SetupResolution;
+  /** Saved progress for an unresolved alert, retained after its 1m candles roll out. */
+  dedupCheckpoint?: import("./dedup").DedupCheckpoint;
   /** Annotated chart snapshot. Absent on older alerts and manual test alerts. */
   snapshot?: AlertSnapshot;
   /** "oanda-history": test alert built from a real past OANDA setup. "replay": synthetic sample. */

@@ -1,6 +1,8 @@
 import { describe, expect, it } from "vitest";
-import { shouldEmitAlert } from "../server/scanner";
+import { shouldEmitAlert, updateAlertResolutions } from "../server/scanner";
 import { findBlockingActiveSetup, isSetupUnresolved, sameDolLevel } from "../src/mmxm/dedup";
+import { aggregate } from "../src/mmxm/candles";
+import type { PairCandles } from "../src/mmxm/engine";
 import type { AlertRecord, Candle, TradePlan } from "../src/mmxm/types";
 
 // 18 Dec 2026 07:28 GMT
@@ -191,5 +193,172 @@ describe("Active-setup / same-DOL dedup (18 Dec duplicate case)", () => {
     prior.push(alertOf(a2, a2.triggerTime));
     // a2 was suppressed, so only a1 is recorded; a3 is still blocked by a1.
     expect(findBlockingActiveSetup(a3, prior.map((a) => ({ ...a, test: false })), candles, a3.triggerTime).blockingAlertId).toBe("g1");
+  });
+});
+
+describe("Rolling-window dedup and persisted resolution", () => {
+  const first = sellPlan();
+  const book = (minutes: Candle[], source: "LIVE" | "DEMO" = "LIVE"): PairCandles => ({
+    pair: "EUR/USD",
+    source,
+    sourceLabel: source,
+    marketOpen: true,
+    candles: {
+      "1m": minutes,
+      "5m": aggregate(minutes, 5),
+      "15m": aggregate(minutes, 15),
+      "1H": aggregate(minutes, 60),
+      "4H": aggregate(minutes, 240),
+    },
+  });
+  const candidate = (at: number) =>
+    sellPlan({ id: "EUR/USD|sell|standard|" + at, triggerTime: at }, at, at + 1);
+  const roundTrip = (alerts: AlertRecord[]): AlertRecord[] => JSON.parse(JSON.stringify(alerts));
+
+  it("keeps blocking a duplicate while the earlier setup is active, including after a fixed 1:2 target", () => {
+    const candles = openPath(T0, 120);
+    const withTarget = { ...first, target2R: 1.0707 };
+    candles[20] = bar(T0 + 1200, 1.0712, 1.0713, 1.0706, 1.0708);
+    const now = T0 + 120 * 60;
+    const stored = updateAlertResolutions([alertOf(withTarget, T0)], [book(candles)], now);
+    expect(stored[0].resolution).toBeUndefined();
+    expect(shouldEmitAlert(candidate(now), stored, now, candles, book(candles).candles)).toEqual({
+      ok: false,
+      reason: "active_setup",
+    });
+  });
+
+  it.each([
+    ["sl_hit", bar(T0 + 20 * 60, 1.0718, 1.0731, 1.0717, 1.0729)],
+    ["tp2_hit", bar(T0 + 20 * 60, 1.0695, 1.0696, 1.06835, 1.0685)],
+    ["invalidated", bar(T0 + 20 * 60, 1.0726, 1.0732, 1.0725, 1.0730)],
+  ] as const)("persists %s and unblocks after the resolving candles leave the window", (outcome, hit) => {
+    let candles = openPath(T0, 60);
+    if (outcome === "invalidated") {
+      for (let i = 0; i < 20; i++) candles[i] = bar(T0 + i * 60, 1.0725, 1.0728, 1.0722, 1.0726);
+    }
+    candles = candles.map((c, i) => (i === 20 ? hit : c));
+    const original = [alertOf(first, T0)];
+    const now = T0 + 60 * 60;
+    const saved = updateAlertResolutions(original, [book(candles)], now);
+    expect(saved[0].resolution).toEqual({ resolvedAt: hit.time, outcome });
+    expect(original[0].resolution).toBeUndefined();
+
+    const later = T0 + 40 * 3600;
+    const recent = openPath(later - 60 * 60, 60);
+    const reloaded = roundTrip(saved);
+    expect(shouldEmitAlert(candidate(later), reloaded, later, recent)).toEqual({ ok: true });
+    // Even if the current window appears to start before the alert, the saved resolution remains final.
+    expect(findBlockingActiveSetup(candidate(later), [{ ...reloaded[0] }], openPath(T0, 60), T0 + 60 * 60).active).toBe(false);
+  });
+
+  it.each(["5m", "15m", "1H"] as const)("uses %s history for a legacy alert resolved before the 1m window", (tf) => {
+    const history = openPath(T0 - 3 * 60, 42 * 60);
+    history[history.findIndex((c) => c.time === T0 + 30 * 60)] = bar(T0 + 30 * 60, 1.0695, 1.0696, 1.06835, 1.0685);
+    const now = T0 + 42 * 3600;
+    const full = book(history);
+    const recent = history.slice(-120);
+    const higher = { [tf]: full.candles[tf] };
+    const legacy = [alertOf(first, T0)];
+
+    expect(shouldEmitAlert(candidate(now), legacy, now, recent, higher)).toEqual({ ok: true });
+    const saved = updateAlertResolutions(legacy, [{ ...full, candles: { ...full.candles, "1m": recent } }], now);
+    expect(saved[0].resolution?.outcome).toBe("tp2_hit");
+  });
+
+  it("still blocks an older setup that higher timeframes show is unresolved", () => {
+    const history = openPath(T0 - 3 * 60, 42 * 60);
+    const now = T0 + 42 * 3600;
+    const full = book(history);
+    const recent = history.slice(-120);
+    const legacy = [alertOf(first, T0)];
+    expect(shouldEmitAlert(candidate(now), legacy, now, recent, full.candles)).toEqual({
+      ok: false,
+      reason: "active_setup",
+    });
+  });
+
+  it("does not use price action before the alert in the first higher-timeframe candle", () => {
+    // The 1H candle starts at 07:00; the alert is at 07:28.
+    const history = openPath(T0 - 28 * 60, 42 * 60 + 28);
+    history[0] = bar(T0 - 28 * 60, 1.0718, 1.0732, 1.0717, 1.0729);
+    // Fill the remaining minutes of the initial hour with saved 1m data.
+    const initial = history.filter((c) => c.time >= T0 && c.time < T0 + 32 * 60);
+    const now = T0 + 42 * 3600;
+    const prior = {
+      ...alertOf(first, T0),
+      initialCandles: initial,
+    };
+    const higher = { "1H": aggregate(history, 60) };
+    expect(findBlockingActiveSetup(candidate(now), [prior], history.slice(-120), now, { higher })).toEqual({
+      active: true,
+      blockingAlertId: first.id,
+      sameDol: true,
+    });
+  });
+
+  it("carries saved progress across the rolling window without losing an earlier fill", () => {
+    const history = openPath(T0, 50 * 60);
+    // Only the first two candles fill the entry.
+    for (let i = 1; i < history.length; i++) {
+      history[i] = bar(history[i].time, 1.0700, 1.0705, 1.0698, 1.0702);
+    }
+    const checkpointAt = 1700;
+    const before = history.slice(0, checkpointAt + 1);
+    const alert = alertOf(first, T0);
+    const checkpointed = updateAlertResolutions([alert], [book(before)], before[before.length - 1].time);
+    expect(checkpointed[0].resolution).toBeUndefined();
+    expect(checkpointed[0].dedupCheckpoint).toEqual({ until: T0 + (checkpointAt + 1) * 60, filled: true });
+
+    const now = T0 + 50 * 3600;
+    const recent = history.slice(-2000).map((c) => ({ ...c }));
+    const stored = roundTrip(checkpointed);
+    expect(shouldEmitAlert(candidate(now), stored, now, recent)).toEqual({ ok: false, reason: "active_setup" });
+
+    // DOL is reached directly from below, without touching the entry zone again.
+    recent[recent.length - 1] = bar(now, 1.0686, 1.0687, 1.0683, 1.0684);
+    const saved = updateAlertResolutions(stored, [book(recent)], now);
+    expect(saved[0].resolution).toEqual({ resolvedAt: now, outcome: "tp2_hit" });
+    expect(saved[0].dedupCheckpoint).toBeUndefined();
+  });
+
+  it("expires a legacy alert older than all available timeframes", () => {
+    const now = T0 + 200 * 24 * 3600;
+    const history = openPath(now - 120 * 60, 120);
+    const b = book(history);
+    const legacy = [alertOf(first, T0)];
+    expect(shouldEmitAlert(candidate(now), legacy, now, history, b.candles)).toEqual({ ok: true });
+    const saved = updateAlertResolutions(legacy, [b], now);
+    expect(saved[0].resolution).toEqual({ resolvedAt: now, outcome: "expired" });
+
+    // With no higher-timeframe data, an alert outside the 1m window also cannot block permanently.
+    const old = T0 + 40 * 3600;
+    expect(shouldEmitAlert(candidate(old), legacy, old, openPath(old - 60 * 60, 60))).toEqual({ ok: true });
+    // Missing data keeps a recent alert active, but not forever.
+    expect(shouldEmitAlert(candidate(T0 + 3600), legacy, T0 + 3600, [])).toEqual({ ok: false, reason: "active_setup" });
+    expect(shouldEmitAlert(candidate(T0 + 48 * 3600), legacy, T0 + 48 * 3600, [])).toEqual({ ok: true });
+  });
+
+  it("never saves resolutions from demo data or changes test alerts", () => {
+    const candles = openPath(T0, 60);
+    candles[20] = bar(T0 + 1200, 1.0718, 1.0731, 1.0717, 1.0729);
+    const alerts = [alertOf(first, T0)];
+    const now = T0 + 3600;
+    expect(updateAlertResolutions(alerts, [book(candles, "DEMO")], now)).toBe(alerts);
+    const tests = [alertOf(first, T0, { telegram: "test" })];
+    expect(updateAlertResolutions(tests, [book(candles)], now)).toBe(tests);
+  });
+
+  it("ignores higher-timeframe candles that close after the evaluated time", () => {
+    const now = T0 + 40 * 3600;
+    const history = openPath(T0 - 3 * 60, 40 * 60 + 30);
+    const future = history.findIndex((c) => c.time === now + 10 * 60);
+    history[future] = bar(now + 10 * 60, 1.0718, 1.0731, 1.0717, 1.0729);
+    const b = book(history);
+    const recent = history.filter((c) => c.time >= now - 3600 && c.time <= now);
+    expect(shouldEmitAlert(candidate(now), [alertOf(first, T0)], now, recent, { "1H": b.candles["1H"] })).toEqual({
+      ok: false,
+      reason: "active_setup",
+    });
   });
 });
