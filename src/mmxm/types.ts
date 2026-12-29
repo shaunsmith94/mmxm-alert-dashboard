@@ -427,6 +427,12 @@ export interface AlertRecord {
   occurredAt?: number;
   /** Set on alerts sent in /api/state (snapshot is fetched on demand to keep polling light). */
   hasSnapshot?: boolean;
+  /**
+   * Option 2 gate: recorded only so the duplicate filter keeps behaving exactly like the verified
+   * 2026 backtest (which filtered Option 2 AFTER dedup). Never sent to Telegram, never auto-traded,
+   * never shown in alert history.
+   */
+  suppressedByOption2?: boolean;
 }
 
 export interface DashboardState {

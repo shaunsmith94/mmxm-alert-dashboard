@@ -3,7 +3,7 @@ import { describe, expect, it } from "vitest";
 import { computeEntryRange, formatHeadsUp, formatPlan, scanMarket, type PairCandles } from "../src/mmxm/engine";
 import { sliceBooksAt } from "../src/mmxm/backscan";
 import { buildReplayBooks } from "../src/mmxm/replay";
-import { headsUpKey, headsUpMoveKey, moveKey, shouldEmitAlert, shouldEmitHeadsUp, type HeadsUpRecord } from "../server/scanner";
+import { headsUpKey, headsUpMoveKey, moveKey, passesOption2Gate, shouldEmitAlert, shouldEmitHeadsUp, type HeadsUpRecord } from "../server/scanner";
 import type { AlertRecord, Candle, HeadsUp, Pair, Timeframe, TradePlan } from "../src/mmxm/types";
 
 const at = (iso: string) => Math.floor(Date.parse(iso) / 1000);
@@ -156,31 +156,47 @@ describe("Acceptable entry range and 1:2 target", () => {
 });
 
 describe("Pre-entry heads-up", () => {
-  it.skipIf(!haveDec)("detects the armed stage before the 1m entry (28 Dec EUR/USD SELL 07:09)", () => {
+  it.skipIf(!haveDec)("detects the armed stage before the 1m entry (1 Dec EUR/USD BUY 06:37, Option 2 setup)", () => {
     const books = decBooks();
-    const before = scanAt(books, "2026-12-28T07:00:00Z", "EUR/USD");
+    const before = scanAt(books, "2026-12-01T06:24:00Z", "EUR/USD");
     expect(before.scan.setup).toBeNull();
     expect(before.scan.headsUp).toBeTruthy();
     const h = before.scan.headsUp!;
     expect(h.pair).toBe("EUR/USD");
-    expect(h.direction).toBe("sell");
-    expect(h.dol).toBeCloseTo(1.06727, 5);
+    expect(h.direction).toBe("buy");
     expect(h.irlSweepTime).toBeLessThanOrEqual(before.nowSec);
 
-    const entry = scanAt(books, "2026-12-28T07:09:00Z", "EUR/USD");
+    const entry = scanAt(books, "2026-12-01T06:37:00Z", "EUR/USD");
     expect(entry.scan.setup?.rrOk).toBe(true);
+    // The entry it leads to passes Option 2 (1H 50% EQ + 15m Turtle Soup).
+    expect(passesOption2Gate(entry.scan.setup!)).toBe(true);
     // Full 1m setup on this scan: no heads-up alongside it.
     expect(entry.scan.headsUp ?? null).toBeNull();
     // Same 1H move, so the earlier heads-up is tied to the later trade alert.
     expect(headsUpMoveKey(h)).toBe(moveKey(entry.scan.setup!));
   });
 
-  it.skipIf(!haveDec)("detects the armed stage before the 01:14 EUR/USD SELL and suppresses on the entry bar", () => {
+  it.skipIf(!haveDec)("Option 2: no heads-up before the 28 Dec EUR/USD SELLs (07:09 and 01:14) that lack 15m Turtle Soup", () => {
     const books = decBooks();
-    const before = scanAt(books, "2026-12-28T01:10:00Z", "EUR/USD");
+    for (const [beforeIso, entryIso] of [
+      ["2026-12-28T07:00:00Z", "2026-12-28T07:09:00Z"],
+      ["2026-12-28T01:10:00Z", "2026-12-28T01:14:00Z"],
+    ]) {
+      const entry = scanAt(books, entryIso, "EUR/USD");
+      expect(entry.scan.setup?.rrOk).toBe(true);
+      expect(passesOption2Gate(entry.scan.setup!)).toBe(false);
+      const before = scanAt(books, beforeIso, "EUR/USD");
+      expect(before.scan.setup).toBeNull();
+      expect(before.scan.headsUp ?? null).toBeNull();
+    }
+  });
+
+  it.skipIf(!haveDec)("suppresses the heads-up on the entry bar (1 Dec EUR/USD BUY 06:37)", () => {
+    const books = decBooks();
+    const before = scanAt(books, "2026-12-01T06:30:00Z", "EUR/USD");
     expect(before.scan.setup).toBeNull();
-    expect(before.scan.headsUp?.direction).toBe("sell");
-    const entry = scanAt(books, "2026-12-28T01:14:00Z", "EUR/USD");
+    expect(before.scan.headsUp?.direction).toBe("buy");
+    const entry = scanAt(books, "2026-12-01T06:37:00Z", "EUR/USD");
     expect(entry.scan.setup?.rrOk).toBe(true);
     expect(entry.scan.headsUp ?? null).toBeNull();
   });
@@ -253,11 +269,14 @@ describe("Pre-entry heads-up", () => {
     const books = decBooks();
     const entry = scanAt(books, "2026-12-28T01:14:00Z", "EUR/USD");
     const plan = entry.scan.setup!;
-    const later = scanAt(books, "2026-12-28T01:24:00Z", "EUR/USD");
+    // 28 Dec 01:52 heads-up passes the Option 2 gate (the old 01:24 heads-up led to a non-Option-2 setup).
+    const later = scanAt(books, "2026-12-28T01:52:00Z", "EUR/USD");
     expect(later.scan.headsUp).toBeTruthy();
-    // Different 1H move key, so only the active-trade rule can block it.
+    // Different 1H move key, so only the active-trade rule can block it. Evaluated at 01:24 (as before),
+    // while the 01:14 trade is still unresolved.
     const h: HeadsUp = { ...later.scan.headsUp!, h1SweepTime: 11, h1CisdTime: 12 };
-    expect(shouldEmitHeadsUp(h, [], [alertOf(plan, entry.nowSec)], later.nowSec, later.candles1m, null)).toEqual({
+    const at0124 = scanAt(books, "2026-12-28T01:24:00Z", "EUR/USD");
+    expect(shouldEmitHeadsUp(h, [], [alertOf(plan, entry.nowSec)], at0124.nowSec, at0124.candles1m, null)).toEqual({
       ok: false,
       reason: "active_setup",
     });
@@ -267,7 +286,8 @@ describe("Pre-entry heads-up", () => {
     const books = decBooks();
     const entry = scanAt(books, "2026-12-28T07:09:00Z", "EUR/USD");
     const plan = entry.scan.setup!;
-    const after = scanAt(books, "2026-12-28T07:40:00Z", "EUR/USD");
+    // 28 Dec 07:47 heads-up passes the Option 2 gate (the old 07:40 heads-up is no longer produced).
+    const after = scanAt(books, "2026-12-28T07:47:00Z", "EUR/USD");
     expect(after.scan.headsUp).toBeTruthy();
     const h = after.scan.headsUp!;
     expect(headsUpMoveKey(h)).toBe(moveKey(plan));
@@ -278,11 +298,11 @@ describe("Pre-entry heads-up", () => {
 
   it.skipIf(!haveDec)("a heads-up never blocks the real 1m entry alert that follows", () => {
     const books = decBooks();
-    const before = scanAt(books, "2026-12-28T07:00:00Z", "EUR/USD");
+    const before = scanAt(books, "2026-12-01T06:24:00Z", "EUR/USD");
     const h = before.scan.headsUp!;
     const sentHeadsUp = huRecord(h, before.nowSec);
     expect(sentHeadsUp.pair).toBe("EUR/USD");
-    const entry = scanAt(books, "2026-12-28T07:09:00Z", "EUR/USD");
+    const entry = scanAt(books, "2026-12-01T06:37:00Z", "EUR/USD");
     // Heads-ups live in their own store and are never passed as alerts, so the real alert is free to send.
     expect(shouldEmitAlert(entry.scan.setup!, [], entry.nowSec, entry.candles1m)).toEqual({ ok: true });
   });

@@ -5,7 +5,7 @@ import { sanitizeCandles } from "../src/mmxm/candles";
 import { buildAlertSnapshot, mergeLiveCandlesIntoSnapshot } from "../src/mmxm/snapshot";
 import { formatLondon, sessionAt } from "../src/mmxm/sessions";
 import { isAlertEnabledPair, PAIRS } from "../src/mmxm/types";
-import type { AlertRecord, AlertSnapshot, Candle, ChartPayload, DashboardState, Direction, Grade, HeadsUp, Pair, Timeframe, TradePlan } from "../src/mmxm/types";
+import type { AlertRecord, AlertSnapshot, PairScan, Candle, ChartPayload, DashboardState, Direction, Grade, HeadsUp, Pair, Timeframe, TradePlan } from "../src/mmxm/types";
 import { extendOandaHistory1m, loadBooks, loadOandaHistoryBooks, oandaConfigured, telegramConfigured } from "./feeds";
 import { findLatestHistoricalSetup, type HistoricalSetup } from "../src/mmxm/backscan";
 import { buildReplayBooks } from "../src/mmxm/replay";
@@ -247,7 +247,7 @@ function capAlerts(list: AlertRecord[]): AlertRecord[] {
 /** Alerts as sent in /api/state: snapshots are fetched on demand (see getAlertSnapshot). */
 function publicAlerts(): AlertRecord[] {
   return alerts
-    .filter((a) => isSupportedPair(a.pair))
+    .filter((a) => isSupportedPair(a.pair) && !a.suppressedByOption2)
     .slice()
     .reverse()
     .map((a) => {
@@ -257,7 +257,7 @@ function publicAlerts(): AlertRecord[] {
 }
 
 export function getAlertSnapshot(id: string, mode: "live" | "snapshot" = "live"): AlertSnapshot | null {
-  const alert = alerts.find((a) => a.id === id && isSupportedPair(a.pair));
+  const alert = alerts.find((a) => a.id === id && isSupportedPair(a.pair) && !a.suppressedByOption2);
   const stored = alert?.snapshot;
   if (!alert || !stored) return null;
   if (mode === "snapshot") return { ...stored, mode: "snapshot", isLive: false };
@@ -275,6 +275,20 @@ export function getAlertSnapshot(id: string, mode: "live" | "snapshot" = "live")
 loadAlerts();
 loadHeadsUps();
 
+
+/**
+ * Option 2 (verified 2026 backtest: 44 filled, 26W/18L, +34.0R, 4.0R max DD):
+ * a live trade signal needs BOTH the 1H 50% EQ rebalance and a clean 15m Turtle Soup.
+ * These are the exact engine notes the backtest filtered on.
+ */
+export const OPTION2_EQ_NOTE = "1H 50% EQ rebalance (optional confluence)";
+export const OPTION2_TURTLE_NOTE = "15m Turtle Soup";
+
+export function passesOption2Gate(plan: Pick<TradePlan, "notes"> | null | undefined): boolean {
+  const notes = plan?.notes ?? [];
+  return notes.includes(OPTION2_EQ_NOTE) && notes.includes(OPTION2_TURTLE_NOTE);
+}
+
 async function recordSetup(plan: TradePlan, candles1m: Candle[], nowSec: number, higher?: HigherTimeframeCandles): Promise<void> {
   // Muted pairs (GBP/USD) are analysed for SMT only and never alert.
   if (!isAlertEnabledPair(plan.pair)) return;
@@ -291,7 +305,10 @@ async function recordSetup(plan: TradePlan, candles1m: Candle[], nowSec: number,
   } catch (err) {
     console.error("snapshot capture failed", err);
   }
-  const telegram = await sendTelegram(message);
+  // Option 2 gate. The setup is still recorded (silently) so the duplicate filter sees exactly the
+  // same alert stream as before; only setups with BOTH 1H 50% EQ and 15m Turtle Soup are alerted/traded.
+  const option2 = passesOption2Gate(plan);
+  const telegram = option2 ? await sendTelegram(message) : "skipped";
   const record: AlertRecord = {
     id: plan.id,
     createdAt: Math.floor(Date.now() / 1000),
@@ -304,9 +321,11 @@ async function recordSetup(plan: TradePlan, candles1m: Candle[], nowSec: number,
     telegram,
     setup: plan,
     ...(snapshot ? { snapshot } : {}),
+    ...(option2 ? {} : { suppressedByOption2: true }),
   };
   alerts = [...alerts, record];
   saveAlerts();
+  if (!option2) return;
   // Demo auto-execution (opt-in, EUR/USD only). Never blocks or breaks alerting.
   try {
     await executeAutoTrade(plan, { alertId: record.id });
@@ -340,6 +359,14 @@ async function recordHeadsUp(h: HeadsUp, candles1m: Candle[], nowSec: number, fu
   const telegram = await sendTelegram(message);
   headsUps = headsUps.map((r) => (r.id === h.id ? { ...r, telegram } : r));
   saveHeadsUps();
+}
+
+/** Dashboard view of a pair: hide live setups that fail the Option 2 gate (they are not trade signals). */
+function visiblePair(p: PairScan): PairScan {
+  const setup = p.setup && passesOption2Gate(p.setup) ? p.setup : null;
+  const rejected = p.rejected && passesOption2Gate(p.rejected) ? p.rejected : null;
+  if (setup === p.setup && rejected === p.rejected) return p;
+  return { ...p, setup, rejected };
 }
 
 export async function runScan(): Promise<DashboardState> {
@@ -382,8 +409,8 @@ export async function runScan(): Promise<DashboardState> {
       oandaConfigured: oandaConfigured(),
       telegramConfigured: telegramConfigured(),
       demoBanner: demo ? "Replay / Demo Data — add OANDA key for live EUR/USD & GBP/USD" : null,
-      pairs,
-      signals: pairs.flatMap((p) => [p.setup, p.rejected].filter(Boolean) as TradePlan[]),
+      pairs: pairs.map(visiblePair),
+      signals: pairs.flatMap((p) => [p.setup, p.rejected].filter((x): x is TradePlan => Boolean(x) && passesOption2Gate(x))),
       alerts: publicAlerts(),
     };
     return state;
@@ -407,7 +434,7 @@ export function getChart(pair: Pair, timeframe: Timeframe): ChartPayload | null 
     source: book.source,
     candles: sanitizeCandles(book.candles[timeframe]),
     state: scan.timeframes[timeframe],
-    setup: scan.setup ?? scan.rejected,
+    setup: [scan.setup, scan.rejected].find((x) => Boolean(x) && passesOption2Gate(x)) ?? null,
   };
 }
 

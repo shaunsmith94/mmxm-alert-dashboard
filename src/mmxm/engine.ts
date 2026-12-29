@@ -578,6 +578,8 @@ export function scanPair(
   let roadblockReason = "Waiting for 1H model";
   /** Same HTF gates the real 1m entry needs (aligned 15m/5m, min alignment, no 5m roadblock, DOL not hit). */
   let armedForEntry = false;
+  /** Option 2 gate: 1H 50% EQ rebalance AND clean 15m Turtle Soup, both in the draw direction. */
+  let option2Ready = false;
   let notes1h = "1H model";
 
   if (!stayOut && draw) {
@@ -642,6 +644,7 @@ export function scanPair(
 
     const minAlign = alignment["1H"] === draw && (alignment["15m"] === draw || clean15Soup || m5Aligned);
     armedForEntry = !dolAlreadyHit && confirmationOk && minAlign && roadblock !== "blocked";
+    option2Ready = rebalanced && clean15Soup;
     if (
       !dolAlreadyHit &&
       confirmationOk &&
@@ -690,7 +693,9 @@ export function scanPair(
   // Pre-entry heads-up: HTF model armed (1H bias + aligned 15m/5m + post-anchor IRL sweep) but the
   // full 1m entry (1m CISD → 50% EQ pullback into 1m FVG) has not printed yet.
   let headsUp: HeadsUp | null = null;
-  if (!stayOut && draw && !setup && !rejected && armedForEntry) {
+  // Option 2: no heads-up unless the 1H 50% EQ rebalance and the 15m Turtle Soup are both present,
+  // otherwise Shaun would be warned about a setup the Option 2 trade gate will reject.
+  if (!stayOut && draw && !setup && !rejected && armedForEntry && option2Ready) {
     const anchorCloseSec = executionAnchorClose(anchorEvents(m15, m5, data, draw));
     const dolTarget = originDol(h1, draw);
     if (anchorCloseSec !== null && dolTarget !== null) {
