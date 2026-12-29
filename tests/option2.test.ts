@@ -4,7 +4,8 @@ import { describe, expect, it } from "vitest";
 import { scanMarket, type PairCandles } from "../src/mmxm/engine";
 import { sliceBooksAt } from "../src/mmxm/backscan";
 import { OPTION2_EQ_NOTE, OPTION2_TURTLE_NOTE, passesOption2Gate } from "../server/scanner";
-import type { Candle, Pair, Timeframe } from "../src/mmxm/types";
+import { sessionAt } from "../src/mmxm/sessions";
+import type { Candle, Pair, Session, Timeframe } from "../src/mmxm/types";
 
 const at = (iso: string) => Math.floor(Date.parse(iso) / 1000);
 const DEC = "/workspace/mmxm-dec-backtest";
@@ -43,15 +44,57 @@ describe("Option 2 gate: 1H 50% EQ rebalance + 15m Turtle Soup", () => {
   });
 
   it("allows a setup with both 1H 50% EQ and 15m Turtle Soup", () => {
-    expect(passesOption2Gate({ notes: [...base, OPTION2_EQ_NOTE, OPTION2_TURTLE_NOTE] })).toBe(true);
+    expect(passesOption2Gate({ notes: [...base, OPTION2_EQ_NOTE, OPTION2_TURTLE_NOTE], session: "London" })).toBe(true);
   });
 
-  it.skipIf(!haveDec)("real engine setups: 1 Dec 06:37 BUY passes; 28 Dec 07:09 SELL (no 15m Turtle Soup) is blocked", () => {
+  it("suppresses an Asia setup even with both 1H 50% EQ and 15m Turtle Soup", () => {
+    expect(passesOption2Gate({ notes: [...base, OPTION2_EQ_NOTE, OPTION2_TURTLE_NOTE], session: "Asia" })).toBe(false);
+  });
+
+  it.each<Session>(["London", "London/NY Overlap", "New York"])("allows a full Option 2 setup in %s", (session) => {
+    expect(passesOption2Gate({ notes: [...base, OPTION2_EQ_NOTE, OPTION2_TURTLE_NOTE], session })).toBe(true);
+    expect(passesOption2Gate({ notes: [...base, OPTION2_EQ_NOTE], session })).toBe(false);
+    expect(passesOption2Gate({ notes: [...base, OPTION2_TURTLE_NOTE], session })).toBe(false);
+  });
+
+  it.each([
+    ["2026-12-29T21:59:00Z", true],
+    ["2026-12-29T22:00:00Z", false],
+    ["2026-12-30T07:59:00Z", false],
+    ["2026-12-30T08:00:00Z", true],
+    ["2026-12-30T13:00:00Z", true],
+    ["2026-12-30T17:00:00Z", true],
+    // Summer time: sessions follow the London clock.
+    ["2026-07-01T20:59:00Z", true],
+    ["2026-07-01T21:00:00Z", false],
+    ["2026-07-02T06:59:00Z", false],
+    ["2026-07-02T07:00:00Z", true],
+  ])("applies the London session boundaries at %s", (iso, expected) => {
+    expect(passesOption2Gate({ notes: [...base, OPTION2_EQ_NOTE, OPTION2_TURTLE_NOTE], session: sessionAt(at(iso)) })).toBe(expected);
+  });
+
+  it("scanner neither sends nor shows Asia heads-ups", () => {
+    const src = fs.readFileSync(path.resolve(__dirname, "../server/scanner.ts"), "utf8");
+    const record = src.slice(src.indexOf("async function recordHeadsUp("), src.indexOf("function visiblePair("));
+    const gate = record.indexOf('if (h.session === "Asia") return;');
+    expect(gate).toBeGreaterThan(-1);
+    expect(gate).toBeLessThan(record.indexOf("saveHeadsUps()"));
+    expect(gate).toBeLessThan(record.indexOf("sendTelegram("));
+    const visible = src.slice(src.indexOf("function visiblePair("), src.indexOf("export async function runScan("));
+    expect(visible).toContain('p.headsUp?.session === "Asia"');
+    expect(visible).toContain("headsUp: null");
+  });
+
+  it.skipIf(!haveDec)("real engine setups: 1 Dec 06:37 BUY (Asia) is suppressed; the same setup passes in London/NY; 28 Dec 07:09 SELL is blocked", () => {
     const ok = scanAt("2026-12-01T06:37:00Z").setup!;
     expect(ok.rrOk).toBe(true);
     expect(ok.notes).toContain(OPTION2_EQ_NOTE);
     expect(ok.notes).toContain(OPTION2_TURTLE_NOTE);
-    expect(passesOption2Gate(ok)).toBe(true);
+    expect(ok.session).toBe("Asia");
+    expect(passesOption2Gate(ok)).toBe(false);
+    for (const session of ["London", "London/NY Overlap", "New York"] as const) {
+      expect(passesOption2Gate({ ...ok, session })).toBe(true);
+    }
 
     const blocked = scanAt("2026-12-28T07:09:00Z").setup!;
     expect(blocked.rrOk).toBe(true);

@@ -110,6 +110,9 @@ export function AutoTradeCard() {
         </span>
       </div>
       {status && !status.configured && <div className="sub">Not connected (add MetaApi keys)</div>}
+      <div className="sub">
+        Option 2: 1H 50% EQ rebalance + 15m Turtle Soup · London and New York only · Asia skipped (22:00–08:00 London)
+      </div>
       {status && (
         <div className="sub">
           {status.pairs.join(", ")} only · {status.riskPct}% risk · fixed 1:2 TP · limit expiry {status.limitExpiryMin} min ·{" "}

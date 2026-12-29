@@ -164,12 +164,14 @@ describe("Pre-entry heads-up", () => {
     const h = before.scan.headsUp!;
     expect(h.pair).toBe("EUR/USD");
     expect(h.direction).toBe("buy");
+    expect(h.session).toBe("Asia");
     expect(h.irlSweepTime).toBeLessThanOrEqual(before.nowSec);
 
     const entry = scanAt(books, "2026-12-01T06:37:00Z", "EUR/USD");
     expect(entry.scan.setup?.rrOk).toBe(true);
-    // The entry it leads to passes Option 2 (1H 50% EQ + 15m Turtle Soup).
-    expect(passesOption2Gate(entry.scan.setup!)).toBe(true);
+    // The entry has both Option 2 conditions, but the live gate suppresses it because it is Asia.
+    expect(passesOption2Gate(entry.scan.setup!)).toBe(false);
+    expect(passesOption2Gate({ ...entry.scan.setup!, session: "London" })).toBe(true);
     // Full 1m setup on this scan: no heads-up alongside it.
     expect(entry.scan.headsUp ?? null).toBeNull();
     // Same 1H move, so the earlier heads-up is tied to the later trade alert.

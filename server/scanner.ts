@@ -278,15 +278,16 @@ loadHeadsUps();
 
 /**
  * Option 2 (verified 2026 backtest: 44 filled, 26W/18L, +34.0R, 4.0R max DD):
- * a live trade signal needs BOTH the 1H 50% EQ rebalance and a clean 15m Turtle Soup.
+ * a live trade signal needs BOTH the 1H 50% EQ rebalance and a clean 15m Turtle Soup,
+ * and must not be in the Asia session (22:00–08:00 London).
  * These are the exact engine notes the backtest filtered on.
  */
 export const OPTION2_EQ_NOTE = "1H 50% EQ rebalance (optional confluence)";
 export const OPTION2_TURTLE_NOTE = "15m Turtle Soup";
 
-export function passesOption2Gate(plan: Pick<TradePlan, "notes"> | null | undefined): boolean {
+export function passesOption2Gate(plan: (Pick<TradePlan, "notes"> & Partial<Pick<TradePlan, "session">>) | null | undefined): boolean {
   const notes = plan?.notes ?? [];
-  return notes.includes(OPTION2_EQ_NOTE) && notes.includes(OPTION2_TURTLE_NOTE);
+  return notes.includes(OPTION2_EQ_NOTE) && notes.includes(OPTION2_TURTLE_NOTE) && plan?.session !== "Asia";
 }
 
 async function recordSetup(plan: TradePlan, candles1m: Candle[], nowSec: number, higher?: HigherTimeframeCandles): Promise<void> {
@@ -337,6 +338,8 @@ async function recordSetup(plan: TradePlan, candles1m: Candle[], nowSec: number,
 
 async function recordHeadsUp(h: HeadsUp, candles1m: Candle[], nowSec: number, fullSetupOnScan: TradePlan | null, higher?: HigherTimeframeCandles): Promise<void> {
   if (!isAlertEnabledPair(h.pair)) return;
+  // No Asia heads-ups: Asia Option 2 entries are suppressed. Don't record it, so London can still send one.
+  if (h.session === "Asia") return;
   const check = shouldEmitHeadsUp(h, headsUps, alerts, nowSec, candles1m, fullSetupOnScan, higher);
   if (!check.ok) return;
   const message = formatHeadsUp(h, PUBLIC_URL);
@@ -365,8 +368,9 @@ async function recordHeadsUp(h: HeadsUp, candles1m: Candle[], nowSec: number, fu
 function visiblePair(p: PairScan): PairScan {
   const setup = p.setup && passesOption2Gate(p.setup) ? p.setup : null;
   const rejected = p.rejected && passesOption2Gate(p.rejected) ? p.rejected : null;
-  if (setup === p.setup && rejected === p.rejected) return p;
-  return { ...p, setup, rejected };
+  const asiaHeadsUp = p.headsUp?.session === "Asia";
+  if (setup === p.setup && rejected === p.rejected && !asiaHeadsUp) return p;
+  return { ...p, setup, rejected, ...(asiaHeadsUp ? { headsUp: null } : {}) };
 }
 
 export async function runScan(): Promise<DashboardState> {
