@@ -3,6 +3,8 @@ import path from "node:path";
 import { computeEntryRange, formatHeadsUp, formatPlan, scanMarket, type PairCandles } from "../src/mmxm/engine";
 import { formatSimpleAlert, formatSimpleHeadsUp } from "../src/mmxm/telegramFormat";
 import { buildForwardLog, getIdea1State, runIdea1 } from "./idea1Live";
+import { advancePortfolio, option2OrderSpec, portfolioGate, portfolioOrders, recordPortfolioOrder } from "./portfolioLive";
+import { syncPortfolioBroker } from "./idea1Live";
 import { sanitizeCandles } from "../src/mmxm/candles";
 import { buildAlertSnapshot, mergeLiveCandlesIntoSnapshot } from "../src/mmxm/snapshot";
 import { formatLondon, sessionAt } from "../src/mmxm/sessions";
@@ -249,7 +251,7 @@ function capAlerts(list: AlertRecord[]): AlertRecord[] {
 /** Alerts as sent in /api/state: snapshots are fetched on demand (see getAlertSnapshot). */
 function publicAlerts(): AlertRecord[] {
   return alerts
-    .filter((a) => isSupportedPair(a.pair) && !a.suppressedByOption2)
+    .filter((a) => isSupportedPair(a.pair) && !a.suppressedByOption2 && !a.suppressedByPortfolio)
     .slice()
     .reverse()
     .map((a) => {
@@ -312,12 +314,22 @@ async function recordSetup(plan: TradePlan, candles1m: Candle[], nowSec: number,
   // Option 2 gate. The setup is still recorded (silently) so the duplicate filter sees exactly the
   // same alert stream as before; only setups with BOTH 1H 50% EQ and 15m Turtle Soup are alerted/traded.
   const option2 = passesOption2Gate(plan);
+  // Shared portfolio rules (one open EUR/USD position, daily stop halts both methods).
+  let gate = { ok: true, reason: "ok" };
+  if (option2 && plan.pair === "EUR/USD") {
+    const b1 = candles1m;
+    advancePortfolio(b1, nowSec);
+    gate = portfolioGate("option2", nowSec);
+  }
+  const portfolioBlocked = option2 && !gate.ok;
   // Option 2 auto-trade runs first so a placed demo order can be noted on the alert itself.
   let autoPlaced = false;
-  if (option2) {
+  let brokerOrderId: string | null = null;
+  if (option2 && !portfolioBlocked) {
     try {
       const ex = await executeAutoTrade(plan, { alertId: plan.id });
       autoPlaced = ex?.status === "placed";
+      brokerOrderId = ex?.orderId ?? null;
     } catch (err) {
       console.error("autotrade hook failed", err);
     }
@@ -332,7 +344,30 @@ async function recordSetup(plan: TradePlan, candles1m: Candle[], nowSec: number,
     rr: 2,
     autoPlaced,
   });
-  const telegram = option2 ? await sendTelegram(telegramText) : "skipped";
+  const telegram = option2 && !portfolioBlocked ? await sendTelegram(telegramText) : "skipped";
+  if (option2 && !portfolioBlocked && plan.pair === "EUR/USD") {
+    const spec = option2OrderSpec(plan, candles1m, nowSec);
+    if (spec) {
+      const last = [...candles1m].reverse().find((b) => b.time + 60 <= nowSec);
+      recordPortfolioOrder(
+        {
+          id: "option2|" + plan.id,
+          method: "option2",
+          direction: plan.direction,
+          action: spec.action,
+          placed: last ? last.time + 60 : nowSec,
+          alertT: last?.time,
+          entry: spec.entry,
+          stop: spec.stop,
+          tp: spec.tp,
+          rr: 2,
+          brokerOrderId,
+        },
+        candles1m,
+      );
+    }
+    await syncPortfolioBroker();
+  }
   const record: AlertRecord = {
     id: plan.id,
     createdAt: Math.floor(Date.now() / 1000),
@@ -346,6 +381,7 @@ async function recordSetup(plan: TradePlan, candles1m: Candle[], nowSec: number,
     setup: plan,
     ...(snapshot ? { snapshot } : {}),
     ...(option2 ? {} : { suppressedByOption2: true }),
+    ...(portfolioBlocked ? { suppressedByPortfolio: gate.reason } : {}),
   };
   alerts = [...alerts, record];
   saveAlerts();
@@ -356,6 +392,11 @@ async function recordSetup(plan: TradePlan, candles1m: Candle[], nowSec: number,
 
 async function recordHeadsUp(h: HeadsUp, candles1m: Candle[], nowSec: number, fullSetupOnScan: TradePlan | null, higher?: HigherTimeframeCandles): Promise<void> {
   if (!isAlertEnabledPair(h.pair)) return;
+  // Daily stop halts both methods for the rest of the CET day.
+  if (h.pair === "EUR/USD") {
+    advancePortfolio(candles1m, nowSec);
+    if (!portfolioGate("option2", nowSec).ok && portfolioGate("option2", nowSec).reason === "daily stop") return;
+  }
   // No Asia heads-ups: Asia Option 2 entries are suppressed. Don't record it, so London can still send one.
   if (h.session === "Asia") return;
   const check = shouldEmitHeadsUp(h, headsUps, alerts, nowSec, candles1m, fullSetupOnScan, higher);

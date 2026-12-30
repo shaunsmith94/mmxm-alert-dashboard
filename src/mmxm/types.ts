@@ -433,6 +433,8 @@ export interface AlertRecord {
    * never shown in alert history.
    */
   suppressedByOption2?: boolean;
+  /** Recorded silently because the shared portfolio rules blocked it (position open or daily stop). */
+  suppressedByPortfolio?: string;
 }
 
 export interface DashboardState {

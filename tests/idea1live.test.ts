@@ -40,7 +40,7 @@ describe("simplified Telegram format", () => {
   });
   it("heads-up, daily stop and results are one line", () => {
     expect(formatSimpleHeadsUp({ pair: "EUR/USD", direction: "sell", method: "option2" })).toBe("Heads-up: EUR/USD SELL setup forming (Option 2)");
-    expect(DAILY_STOP_MESSAGE).toBe("Daily stop hit, no more Idea 1 trades today");
+    expect(DAILY_STOP_MESSAGE).toBe("Daily stop hit, no more trades today");
     expect(formatIdea1Outcome({ direction: "sell", status: "loss", r: -1 })).toBe("Idea 1 result: EUR/USD SELL LOSS -1R");
     expect(formatAutoTradeResult({ status: "placed", pair: "EUR/USD", direction: "sell", reason: "", action: "limit", volume: 1, entry: 1.1 }).split("\n")).toHaveLength(1);
     expect(formatAutoTradeResult({ status: "skipped", pair: "EUR/USD", direction: "buy", reason: "x" }).split("\n")).toHaveLength(1);
@@ -198,16 +198,25 @@ describe("Idea 1 demo auto-placement", () => {
     expect(m.calls).toHaveLength(0);
   });
 
-  it("max 1 active Idea 1, but an open Option 2 trade does not block Idea 1", async () => {
-    let m = mockMetaApi({ positions: [{ symbol: "EURUSD", comment: "MMXM idea1" }] });
+  it("an open EUR/USD position blocks Idea 1, but a pending Option 2 limit does not", async () => {
+    let m = mockMetaApi({ positions: [{ symbol: "EURUSD", comment: "MMXM demo auto" }] });
     __setAutoTradeDeps({ fetch: m.fetch, telegram: async () => undefined });
-    expect((await executeIdea1Trade(req))?.reason).toBe("already have active Idea 1 position/order");
+    expect((await executeIdea1Trade(req))?.reason).toBe("already have an open EUR/USD position");
     m = mockMetaApi({ orders: [{ symbol: "EURUSD", comment: "MMXM demo auto" }] });
     __setAutoTradeDeps({ fetch: m.fetch, telegram: async () => undefined });
     expect((await executeIdea1Trade(req))?.status).toBe("placed");
   });
 
-  it("Option 2 still blocks on its own trade but not on an Idea 1 trade", async () => {
+  it("Idea 1 limit expires at the session window end", async () => {
+    const m = mockMetaApi();
+    __setAutoTradeDeps({ fetch: m.fetch, telegram: async () => undefined });
+    const end = Math.floor(Date.now() / 1000) + 50 * 60;
+    expect((await executeIdea1Trade({ ...req, expiresAtSec: end }))?.status).toBe("placed");
+    const body = trades(m.calls)[0].body;
+    expect(Math.abs(Date.parse(body.expiration.time) / 1000 - end)).toBeLessThan(2);
+  });
+
+  it("Option 2 is blocked by an open Idea 1 position but not by a pending Idea 1 limit", async () => {
     const plan = {
       id: "p", pair: "EUR/USD", direction: "sell", grade: "A+", cisdMode: "standard", session: "London",
       entryLow: 1.1012, entryHigh: 1.1014, entry: 1.1013, stop: 1.1019, partial: 1.1005, dol: 1.0995, rr: 3, rrOk: true,
@@ -215,7 +224,10 @@ describe("Idea 1 demo auto-placement", () => {
     let m = mockMetaApi({ positions: [{ symbol: "EURUSD", comment: "MMXM idea1", magic: 770001 }], bid: 1.1012, ask: 1.1013 });
     __setAutoTradeDeps({ fetch: m.fetch, telegram: async () => undefined });
     const a = await executeAutoTrade(plan);
-    expect(a?.reason).not.toBe("already have active position/order");
+    expect(a?.reason).toBe("already have active position/order");
+    m = mockMetaApi({ orders: [{ symbol: "EURUSD", comment: "MMXM idea1", magic: 770001 }], bid: 1.1012, ask: 1.1013 });
+    __setAutoTradeDeps({ fetch: m.fetch, telegram: async () => undefined });
+    expect((await executeAutoTrade(plan))?.reason).not.toBe("already have active position/order");
     m = mockMetaApi({ positions: [{ symbol: "EURUSD", comment: "MMXM demo auto" }], bid: 1.1012, ask: 1.1013 });
     __setAutoTradeDeps({ fetch: m.fetch, telegram: async () => undefined });
     expect((await executeAutoTrade(plan))?.reason).toBe("already have active position/order");

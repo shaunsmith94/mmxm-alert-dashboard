@@ -241,6 +241,7 @@ interface MetaPrice {
 }
 
 interface MetaPositionOrOrder {
+  id?: string;
   symbol?: string;
   comment?: string;
   magic?: number;
@@ -505,8 +506,10 @@ async function executeInner(plan: TradePlan, ctx: AutoTradeContext): Promise<Aut
     // Max 1 active Option 2 trade. Idea 1 orders (comment "MMXM idea1") do not count, so each method
     // may hold one EUR/USD trade (at most 2 in total). Everything else is unchanged.
     const notIdea1 = (p: MetaPositionOrOrder) => !isIdea1Tagged(p);
+    // One open EUR/USD position at a time across both methods. A pending Idea 1 limit does not block
+    // Option 2 (pending limits of both methods may coexist); any other pending EURUSD order does.
     const busy =
-      (Array.isArray(positions) && positions.some((p) => sameSymbolFamily(p.symbol, symbol) && notIdea1(p))) ||
+      (Array.isArray(positions) && positions.some((p) => sameSymbolFamily(p.symbol, symbol))) ||
       (Array.isArray(orders) && orders.some((o) => sameSymbolFamily(o.symbol, symbol) && notIdea1(o)));
     if (busy) {
       return record({ ...baseEntry(plan, alertId), symbol, reason: "already have active position/order" }, true);
@@ -625,6 +628,8 @@ export interface Idea1OrderRequest {
   stop: number;
   /** Full DOL target. */
   dol: number;
+  /** Pending-order expiry: the Idea 1 session window end (Unix sec). */
+  expiresAtSec?: number;
 }
 
 /**
@@ -671,10 +676,9 @@ async function executeIdea1Inner(req: Idea1OrderRequest): Promise<AutoTradeLogEn
       metaGet<MetaPositionOrOrder[]>(`${base}/positions`, token),
       metaGet<MetaPositionOrOrder[]>(`${base}/orders`, token),
     ]);
-    const idea1Busy =
-      (Array.isArray(positions) && positions.some((p) => sameSymbolFamily(p.symbol, symbol) && isIdea1Tagged(p))) ||
-      (Array.isArray(orders) && orders.some((o) => sameSymbolFamily(o.symbol, symbol) && isIdea1Tagged(o)));
-    if (idea1Busy) return record({ ...base0, symbol, reason: "already have active Idea 1 position/order" }, true);
+    // One open EUR/USD position at a time across both methods. Pending Option 2 limits may coexist.
+    const idea1Busy = Array.isArray(positions) && positions.some((p) => sameSymbolFamily(p.symbol, symbol));
+    if (idea1Busy) return record({ ...base0, symbol, reason: "already have an open EUR/USD position" }, true);
 
     const sym = encodeURIComponent(symbol);
     const [spec, quote] = await Promise.all([
@@ -721,7 +725,8 @@ async function executeIdea1Inner(req: Idea1OrderRequest): Promise<AutoTradeLogEn
     };
     const modes = spec.allowedExpirationModes;
     if (!modes || modes.includes("SYMBOL_EXPIRATION_SPECIFIED")) {
-      trade.expiration = { type: "ORDER_TIME_SPECIFIED", time: new Date(Date.now() + cfg.limitExpiryMin * 60_000).toISOString() };
+      const endMs = req.expiresAtSec ? req.expiresAtSec * 1000 : Date.now() + cfg.limitExpiryMin * 60_000;
+      trade.expiration = { type: "ORDER_TIME_SPECIFIED", time: new Date(endMs).toISOString() };
     }
     if (!isAutoTradeEnabled()) return null;
     const res = await fetchImpl(`${base}/trade`, {
@@ -856,4 +861,46 @@ export async function testAutoTradeConnection(): Promise<{
       error: err instanceof Error ? err.message : "MetaApi connection failed",
     };
   }
+}
+
+/**
+ * Cancel pending demo orders by id (portfolio rules: other method filled, or daily stop).
+ * Same rails: configured, kill switch ON, demo-only lock. Returns ids cancelled or no longer pending.
+ */
+async function cancelInner(orderIds: string[], reason: string): Promise<string[]> {
+  const cfg = getAutoTradeConfig();
+  if (!isConfigured(cfg) || !isAutoTradeEnabled() || !orderIds.length) return [];
+  const token = cfg.token!;
+  const done: string[] = [];
+  try {
+    const base = await clientBase(cfg);
+    const info = await metaGet<MetaAccountInfo>(base + "/account-information", token);
+    if (cfg.demoOnly && !isDemoAccount(info)) return [];
+    const open = await metaGet<MetaPositionOrOrder[]>(base + "/orders", token);
+    const openIds = new Set((Array.isArray(open) ? open : []).map((o) => String(o.id ?? "")));
+    for (const id of orderIds) {
+      if (!openIds.has(String(id))) {
+        done.push(id);
+        continue;
+      }
+      const res = await fetchImpl(base + "/trade", {
+        method: "POST",
+        headers: { "auth-token": token, "Content-Type": "application/json", Accept: "application/json" },
+        body: JSON.stringify({ actionType: "ORDER_CANCEL", orderId: String(id) }),
+      });
+      const body = (await res.json().catch(() => ({}))) as { numericCode?: number };
+      const ok = res.ok && (body.numericCode === undefined || [0, 10008, 10009, 10010].includes(body.numericCode));
+      console.log("[autotrade] CANCEL " + id + " (" + reason + ") " + (ok ? "ok" : "failed"));
+      if (ok) done.push(id);
+    }
+  } catch (err) {
+    console.warn("autotrade cancel failed", err);
+  }
+  return done;
+}
+
+export function cancelDemoOrders(orderIds: string[], reason: string): Promise<string[]> {
+  const run = chain.then(() => cancelInner(orderIds, reason)).catch(() => [] as string[]);
+  chain = run;
+  return run;
 }

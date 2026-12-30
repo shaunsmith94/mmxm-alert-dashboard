@@ -18,8 +18,24 @@ import {
 import { formatIdea1Outcome, formatSimpleAlert, DAILY_STOP_MESSAGE } from "../src/mmxm/telegramFormat";
 import type { AlertRecord, Candle, TradePlan } from "../src/mmxm/types";
 import type { PairCandles } from "../src/mmxm/engine";
+import { Portfolio } from "../src/mmxm/portfolio";
+
+class PortfolioView extends Portfolio {
+  constructor() {
+    super(portfolioOrders());
+  }
+}
 import { sendTelegram } from "./telegram";
-import { executeIdea1Trade, type AutoTradeLogEntry } from "./metaapi";
+import { cancelDemoOrders, executeIdea1Trade, type AutoTradeLogEntry } from "./metaapi";
+import {
+  advancePortfolio,
+  brokerCancelsPending,
+  portfolioGate,
+  portfolioOrders,
+  portfolioState,
+  recordPortfolioOrder,
+  savePortfolio,
+} from "./portfolioLive";
 
 const DATA_DIR = path.resolve(process.cwd(), "data");
 const FILE = path.join(DATA_DIR, "idea1.json");
@@ -51,7 +67,7 @@ let stored: Stored = { records: [], stopSentDays: [], startedAt: null };
 let loaded = false;
 let sendImpl: (text: string) => Promise<"sent" | "skipped" | "failed"> = (t) => sendTelegram(t);
 let persist = true;
-let placeImpl: (req: { id: string; direction: "buy" | "sell"; entry: number; stop: number; dol: number }) => Promise<AutoTradeLogEntry | null> = (r) =>
+let placeImpl: (req: { id: string; direction: "buy" | "sell"; entry: number; stop: number; dol: number; expiresAtSec?: number }) => Promise<AutoTradeLogEntry | null> = (r) =>
   executeIdea1Trade(r);
 
 export function __setIdea1Deps(deps: { send?: typeof sendImpl; persist?: boolean; place?: typeof placeImpl }): void {
@@ -215,22 +231,26 @@ export async function runIdea1(
   if (stored.startedAt === null) stored.startedAt = nowSec;
   let changed = false;
 
-  // 1. Update outcomes of earlier alerts.
+  // 1. Update outcomes from the shared portfolio tracker (30-min? no: Idea 1 limits live to window end).
+  advancePortfolio(m1, nowSec);
+  const pfOrders = portfolioOrders();
   for (const r of stored.records) {
-    if (r.status === "win" || r.status === "loss" || r.status === "expired") continue;
-    const p = simulateIdea1(r, m1, nowSec);
-    if (p.status !== r.status || p.fillT !== r.fillT) {
-      r.status = p.status;
-      r.fillT = p.fillT;
-      r.exitT = p.exitT;
-      r.r = p.r;
+    const o = pfOrders.find((x) => x.id === r.id);
+    if (!o) continue;
+    const status: Idea1Status =
+      o.status === "pending" ? "pending" : o.status === "open" ? "open" : o.status === "closed" ? (o.R !== null && o.R > 0 ? "win" : "loss") : "expired";
+    if (status !== r.status || o.fillT !== r.fillT) {
+      r.status = status;
+      r.fillT = o.fillT;
+      r.exitT = o.status === "closed" ? o.exitT : (o.cancelT ?? o.exitT);
+      r.r = o.status === "closed" ? o.R : null;
       changed = true;
     }
-    if ((r.status === "win" || r.status === "loss" || r.status === "expired") && !r.outcomeSent) {
+    if ((status === "win" || status === "loss" || status === "expired") && !r.outcomeSent) {
       r.outcomeSent = true;
       changed = true;
       try {
-        await sendImpl(formatIdea1Outcome({ direction: r.direction, status: r.status as "win" | "loss" | "expired", r: r.r }));
+        await sendImpl(formatIdea1Outcome({ direction: r.direction, status: status as "win" | "loss" | "expired", r: r.r }));
       } catch (err) {
         console.warn("idea1 outcome telegram failed", err);
       }
@@ -241,8 +261,9 @@ export async function runIdea1(
 
   // 2. Daily stop notice, once per CET day, only when an Idea 1 alert could otherwise still come today.
   const today = cetDay(nowSec);
-  if (dailyStopActive(losses, nowSec) && !stored.stopSentDays.includes(today)) {
-    stored.stopSentDays.push(today);
+  const stopNow = new PortfolioView().dailyStopHit(nowSec);
+  if (stopNow && !portfolioState().stopSentDays.includes(today)) {
+    portfolioState().stopSentDays.push(today);
     changed = true;
     try {
       await sendImpl(DAILY_STOP_MESSAGE);
@@ -261,12 +282,13 @@ export async function runIdea1(
       if (stored.records.some((r) => r.id === c.id)) continue;
       const prog = simulateIdea1(c, m1, nowSec);
       if (prog.status !== "pending") continue; // already filled, cancelled or expired before we saw it
-      const d = decideIdea1(c, stored.records, losses, nowSec, false);
-      if (!d.take) continue;
+      if (stored.records.some((r) => r.id === c.id)) continue;
+      const d = portfolioGate("idea1", nowSec);
+      if (!d.ok) continue;
       // Demo auto-placement first, so the alert can say whether the demo order went on.
       let placed: AutoTradeLogEntry | null = null;
       try {
-        placed = await placeImpl({ id: c.id, direction: c.direction, entry: c.entry, stop: c.stop, dol: c.dol });
+        placed = await placeImpl({ id: c.id, direction: c.direction, entry: c.entry, stop: c.stop, dol: c.dol, expiresAtSec: Math.max(c.winEndT, c.confirmT + 60) });
       } catch (err) {
         console.error("idea1 autotrade hook failed", err);
       }
@@ -285,6 +307,25 @@ export async function runIdea1(
           : null,
       };
       stored.records.push(rec);
+      recordPortfolioOrder(
+        {
+          id: c.id,
+          method: "idea1",
+          direction: c.direction,
+          action: "limit",
+          placed: c.confirmT,
+          day: c.day,
+          entry: c.entry,
+          stop: c.stop,
+          tp: c.dol,
+          rr: c.rr,
+          winEndT: c.winEndT,
+          prio: c.tf === "15m" ? 1 : 2,
+          brokerOrderId: placed?.status === "placed" ? (placed.orderId ?? null) : null,
+        },
+        m1,
+      );
+      await syncPortfolioBroker();
       save();
       try {
         rec.telegram = await sendImpl(message);
@@ -294,6 +335,7 @@ export async function runIdea1(
       changed = true;
     }
   }
+  await syncPortfolioBroker();
   if (changed) save();
 }
 
@@ -381,4 +423,14 @@ export function getIdea1State(): {
     dailyStopToday: stored.stopSentDays.includes(cetDay(now)),
     records: stored.records.slice().reverse(),
   };
+}
+
+/** Cancel demo pending orders that the portfolio rules cancelled (other method filled, daily stop). */
+export async function syncPortfolioBroker(): Promise<void> {
+  const todo = brokerCancelsPending();
+  if (!todo.length) return;
+  const ids = todo.map((o) => String(o.brokerOrderId));
+  const done = await cancelDemoOrders(ids, todo.map((o) => o.status).join(", "));
+  for (const o of todo) if (done.includes(String(o.brokerOrderId))) o.brokerCancelled = true;
+  savePortfolio();
 }

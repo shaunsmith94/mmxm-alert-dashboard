@@ -10,7 +10,7 @@ export const METHOD_LABEL: Record<AlertMethod, string> = {
 };
 
 export const AUTO_PLACED_LINE = "Auto-placed on demo";
-export const DAILY_STOP_MESSAGE = "Daily stop hit, no more Idea 1 trades today";
+export const DAILY_STOP_MESSAGE = "Daily stop hit, no more trades today";
 
 function px(n: number): string {
   return n.toFixed(5);
