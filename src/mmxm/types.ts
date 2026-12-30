@@ -447,4 +447,8 @@ export interface DashboardState {
   pairs: PairScan[];
   signals: TradePlan[];
   alerts: AlertRecord[];
+  /** Idea 1 (alerts only) forward-test records. */
+  idea1?: unknown;
+  /** Forward-test log with one row per alert, tagged by method. */
+  forwardLog?: unknown;
 }

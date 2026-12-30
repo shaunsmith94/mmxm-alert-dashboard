@@ -1,6 +1,8 @@
 import fs from "node:fs";
 import path from "node:path";
-import { formatHeadsUp, formatPlan, scanMarket, type PairCandles } from "../src/mmxm/engine";
+import { computeEntryRange, formatHeadsUp, formatPlan, scanMarket, type PairCandles } from "../src/mmxm/engine";
+import { formatSimpleAlert, formatSimpleHeadsUp } from "../src/mmxm/telegramFormat";
+import { buildForwardLog, getIdea1State, runIdea1 } from "./idea1Live";
 import { sanitizeCandles } from "../src/mmxm/candles";
 import { buildAlertSnapshot, mergeLiveCandlesIntoSnapshot } from "../src/mmxm/snapshot";
 import { formatLondon, sessionAt } from "../src/mmxm/sessions";
@@ -299,6 +301,7 @@ async function recordSetup(plan: TradePlan, candles1m: Candle[], nowSec: number,
   if (!check.ok) return;
   seen.add(plan.id);
   seenMoves.add(mk);
+  // Dashboard keeps the detailed plan text; Telegram gets the simplified format.
   const message = formatPlan(plan) + "\n\n" + liveChartLink(plan.id);
   let snapshot: AlertSnapshot | null = null;
   try {
@@ -309,7 +312,27 @@ async function recordSetup(plan: TradePlan, candles1m: Candle[], nowSec: number,
   // Option 2 gate. The setup is still recorded (silently) so the duplicate filter sees exactly the
   // same alert stream as before; only setups with BOTH 1H 50% EQ and 15m Turtle Soup are alerted/traded.
   const option2 = passesOption2Gate(plan);
-  const telegram = option2 ? await sendTelegram(message) : "skipped";
+  // Option 2 auto-trade runs first so a placed demo order can be noted on the alert itself.
+  let autoPlaced = false;
+  if (option2) {
+    try {
+      const ex = await executeAutoTrade(plan, { alertId: plan.id });
+      autoPlaced = ex?.status === "placed";
+    } catch (err) {
+      console.error("autotrade hook failed", err);
+    }
+  }
+  const telegramText = formatSimpleAlert({
+    pair: plan.pair,
+    direction: plan.direction,
+    method: "option2",
+    entry: plan.entry,
+    tp: computeEntryRange(plan).target2R,
+    sl: plan.stop,
+    rr: 2,
+    autoPlaced,
+  });
+  const telegram = option2 ? await sendTelegram(telegramText) : "skipped";
   const record: AlertRecord = {
     id: plan.id,
     createdAt: Math.floor(Date.now() / 1000),
@@ -327,12 +350,7 @@ async function recordSetup(plan: TradePlan, candles1m: Candle[], nowSec: number,
   alerts = [...alerts, record];
   saveAlerts();
   if (!option2) return;
-  // Demo auto-execution (opt-in, EUR/USD only). Never blocks or breaks alerting.
-  try {
-    await executeAutoTrade(plan, { alertId: record.id });
-  } catch (err) {
-    console.error("autotrade hook failed", err);
-  }
+  // Demo auto-execution already ran above (Option 2 only). Idea 1 never reaches this function.
 }
 
 
@@ -343,6 +361,7 @@ async function recordHeadsUp(h: HeadsUp, candles1m: Candle[], nowSec: number, fu
   const check = shouldEmitHeadsUp(h, headsUps, alerts, nowSec, candles1m, fullSetupOnScan, higher);
   if (!check.ok) return;
   const message = formatHeadsUp(h, PUBLIC_URL);
+  const telegramText = formatSimpleHeadsUp({ pair: h.pair, direction: h.direction, method: "option2" });
   // Record before sending so a slow Telegram call can never double-send on the next scan.
   headsUps = [
     ...headsUps,
@@ -359,7 +378,7 @@ async function recordHeadsUp(h: HeadsUp, candles1m: Candle[], nowSec: number, fu
     },
   ];
   saveHeadsUps();
-  const telegram = await sendTelegram(message);
+  const telegram = await sendTelegram(telegramText);
   headsUps = headsUps.map((r) => (r.id === h.id ? { ...r, telegram } : r));
   saveHeadsUps();
 }
@@ -402,6 +421,12 @@ export async function runScan(): Promise<DashboardState> {
         await recordHeadsUp(pair.headsUp, book?.candles["1m"] ?? [], nowSec, pair.setup, book?.candles);
       }
     }
+    // Idea 1 forward test (EUR/USD, demo auto-placement via its own tagged orders). Isolated from Option 2.
+    try {
+      await runIdea1(booksCache, alerts, nowSec);
+    } catch (err) {
+      console.error("idea1 scan failed", err);
+    }
     lastScanAt = nowSec;
     const demo = pairs.some((p) => p.source === "DEMO");
     state = {
@@ -416,6 +441,11 @@ export async function runScan(): Promise<DashboardState> {
       pairs: pairs.map(visiblePair),
       signals: pairs.flatMap((p) => [p.setup, p.rejected].filter((x): x is TradePlan => Boolean(x) && passesOption2Gate(x))),
       alerts: publicAlerts(),
+      idea1: getIdea1State(),
+      forwardLog: (() => {
+        const b = booksCache.find((x) => x.pair === "EUR/USD");
+        return buildForwardLog(alerts, b?.candles["1m"] ?? [], nowSec);
+      })(),
     };
     return state;
   } finally {

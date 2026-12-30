@@ -3,6 +3,7 @@ import path from "node:path";
 import type { TradePlan } from "../src/mmxm/types";
 import { computeEntryRange } from "../src/mmxm/engine";
 import { sendTelegram } from "./telegram";
+import { formatAutoTradeResult } from "../src/mmxm/telegramFormat";
 import { ALERT_ENABLED_PAIRS } from "../src/mmxm/types";
 
 /**
@@ -59,6 +60,8 @@ export interface AutoTradeLogEntry {
   status: AutoTradeStatus;
   reason: string;
   orderId?: string | null;
+  /** Which method placed it. Absent on older Option 2 entries. */
+  method?: "option2" | "idea1";
 }
 
 export interface AccountSummary {
@@ -239,6 +242,8 @@ interface MetaPrice {
 
 interface MetaPositionOrOrder {
   symbol?: string;
+  comment?: string;
+  magic?: number;
 }
 
 /** Demo check: type contains DEMO, or the server name looks like demo/practice/trial. REAL type is never demo. */
@@ -262,6 +267,13 @@ export function pickEurusdSymbol(symbols: readonly string[]): string | null {
   const exact = matches.find((s) => s.toUpperCase() === "EURUSD");
   if (exact) return exact;
   return matches.slice().sort((a, b) => a.length - b.length)[0];
+}
+
+export const IDEA1_COMMENT = "MMXM idea1";
+export const IDEA1_MAGIC = 770001;
+
+export function isIdea1Tagged(p: { comment?: string; magic?: number }): boolean {
+  return p.magic === IDEA1_MAGIC || String(p.comment ?? "").startsWith(IDEA1_COMMENT);
 }
 
 function sameSymbolFamily(symbol: string | undefined, brokerSymbol: string): boolean {
@@ -401,21 +413,7 @@ async function record(entry: AutoTradeLogEntry, notify: boolean): Promise<AutoTr
   const tag = `${entry.pair} ${entry.direction.toUpperCase()}`;
   console.log(`[autotrade] ${entry.status.toUpperCase()} ${tag} ${entry.action} — ${entry.reason}`);
   if (notify) {
-    let text: string;
-    if (entry.status === "placed") {
-      text = [
-        `🤖 DEMO AUTO-TRADE PLACED | ${tag}`,
-        `${entry.action === "market" ? "Market" : "Limit"} ${entry.volume} lots @ ${entry.entry}`,
-        `SL ${entry.stopLoss} · TP (1:2) ${entry.takeProfit}`,
-        entry.action === "limit" ? `Limit expires in ${getAutoTradeConfig().limitExpiryMin} min if unfilled` : "",
-      ]
-        .filter(Boolean)
-        .join("\n");
-    } else if (entry.status === "refused") {
-      text = `⛔ DEMO AUTO-TRADE REFUSED | ${tag}: ${entry.reason}`;
-    } else {
-      text = `⚠️ DEMO AUTO-TRADE ${entry.status === "failed" ? "FAILED" : "SKIPPED"}: ${entry.reason} (${tag})`;
-    }
+    const text = formatAutoTradeResult(entry);
     try {
       await telegramImpl(text);
     } catch (err) {
@@ -504,9 +502,12 @@ async function executeInner(plan: TradePlan, ctx: AutoTradeContext): Promise<Aut
       metaGet<MetaPositionOrOrder[]>(`${base}/positions`, token),
       metaGet<MetaPositionOrOrder[]>(`${base}/orders`, token),
     ]);
+    // Max 1 active Option 2 trade. Idea 1 orders (comment "MMXM idea1") do not count, so each method
+    // may hold one EUR/USD trade (at most 2 in total). Everything else is unchanged.
+    const notIdea1 = (p: MetaPositionOrOrder) => !isIdea1Tagged(p);
     const busy =
-      (Array.isArray(positions) && positions.some((p) => sameSymbolFamily(p.symbol, symbol))) ||
-      (Array.isArray(orders) && orders.some((o) => sameSymbolFamily(o.symbol, symbol)));
+      (Array.isArray(positions) && positions.some((p) => sameSymbolFamily(p.symbol, symbol) && notIdea1(p))) ||
+      (Array.isArray(orders) && orders.some((o) => sameSymbolFamily(o.symbol, symbol) && notIdea1(o)));
     if (busy) {
       return record({ ...baseEntry(plan, alertId), symbol, reason: "already have active position/order" }, true);
     }
@@ -613,6 +614,154 @@ async function executeInner(plan: TradePlan, ctx: AutoTradeContext): Promise<Aut
       true,
     );
   }
+}
+
+
+export interface Idea1OrderRequest {
+  id: string;
+  direction: "buy" | "sell";
+  /** 0.618 OTE limit price. */
+  entry: number;
+  stop: number;
+  /** Full DOL target. */
+  dol: number;
+}
+
+/**
+ * Idea 1 demo auto-placement. Same rails as Option 2: configured check, kill switch, demo-only lock,
+ * EUR/USD only, 1% risk sized down to the volume step, 30-minute limit expiry.
+ * Differences: always a limit at the OTE entry, TP at the full DOL, tagged comment/magic "MMXM idea1",
+ * and max 1 active Idea 1 trade (Option 2 trades do not block it).
+ * Quiet (returns null) when MetaApi is not configured or the kill switch is OFF.
+ */
+async function executeIdea1Inner(req: Idea1OrderRequest): Promise<AutoTradeLogEntry | null> {
+  const cfg = getAutoTradeConfig();
+  if (!isConfigured(cfg)) return null;
+  const base0: AutoTradeLogEntry = {
+    at: new Date().toISOString(),
+    alertId: req.id,
+    pair: "EUR/USD",
+    direction: req.direction,
+    action: "none",
+    symbol: null,
+    volume: null,
+    entry: req.entry,
+    stopLoss: req.stop,
+    takeProfit: req.dol,
+    status: "skipped",
+    reason: "",
+    method: "idea1",
+  };
+  if (!isAutoTradeEnabled()) return null;
+  const token = cfg.token!;
+  try {
+    const base = await clientBase(cfg);
+    const info = await metaGet<MetaAccountInfo>(`${base}/account-information`, token);
+    if (cfg.demoOnly && !isDemoAccount(info)) {
+      return record({ ...base0, status: "refused", reason: `account is not a demo account (type ${info.type ?? "?"}, server ${info.server ?? "?"}) — demo-only lock` }, true);
+    }
+    if (info.tradeAllowed === false) {
+      return record({ ...base0, reason: "trading not allowed on this MT5 account (investor password?)" }, true);
+    }
+    const symbols = await metaGet<string[]>(`${base}/symbols`, token);
+    const symbol = pickEurusdSymbol(Array.isArray(symbols) ? symbols : []);
+    if (!symbol) return record({ ...base0, reason: "EURUSD symbol not found on broker" }, true);
+
+    const [positions, orders] = await Promise.all([
+      metaGet<MetaPositionOrOrder[]>(`${base}/positions`, token),
+      metaGet<MetaPositionOrOrder[]>(`${base}/orders`, token),
+    ]);
+    const idea1Busy =
+      (Array.isArray(positions) && positions.some((p) => sameSymbolFamily(p.symbol, symbol) && isIdea1Tagged(p))) ||
+      (Array.isArray(orders) && orders.some((o) => sameSymbolFamily(o.symbol, symbol) && isIdea1Tagged(o)));
+    if (idea1Busy) return record({ ...base0, symbol, reason: "already have active Idea 1 position/order" }, true);
+
+    const sym = encodeURIComponent(symbol);
+    const [spec, quote] = await Promise.all([
+      metaGet<MetaSymbolSpec>(`${base}/symbols/${sym}/specification`, token),
+      metaGet<MetaPrice>(`${base}/symbols/${sym}/current-price`, token),
+    ]);
+    const digits = spec.digits ?? 5;
+    const buy = req.direction === "buy";
+    const entryPrice = roundPrice(req.entry, digits);
+    const stopLoss = roundPrice(req.stop, digits);
+    const takeProfit = roundPrice(req.dol, digits);
+    // A limit must rest on the pullback side: buy limit below the ask, sell limit above the bid.
+    if (buy ? !(entryPrice < quote.ask) : !(entryPrice > quote.bid)) {
+      return record({ ...base0, symbol, reason: "price already at or through the OTE limit" }, true);
+    }
+    if (buy ? !(stopLoss < entryPrice && entryPrice < takeProfit) : !(takeProfit < entryPrice && entryPrice < stopLoss)) {
+      return record({ ...base0, symbol, reason: "invalid SL/TP geometry for entry" }, true);
+    }
+    const tickValue = resolveTickValue(spec, info);
+    if (tickValue === null) return record({ ...base0, symbol, reason: "cannot determine tick value for lot sizing" }, true);
+    const sizing = calculateLotSize({
+      balance: Number(info.balance),
+      equity: Number(info.equity ?? info.balance),
+      riskPct: cfg.riskPct,
+      entry: entryPrice,
+      stop: stopLoss,
+      tickSize: spec.tickSize,
+      tickValue,
+      minVolume: spec.minVolume,
+      maxVolume: spec.maxVolume,
+      volumeStep: spec.volumeStep,
+    });
+    if (sizing.volume === null) return record({ ...base0, symbol, reason: sizing.reason ?? "lot size unavailable" }, true);
+
+    const trade: Record<string, unknown> = {
+      actionType: buy ? "ORDER_TYPE_BUY_LIMIT" : "ORDER_TYPE_SELL_LIMIT",
+      symbol,
+      volume: sizing.volume,
+      openPrice: entryPrice,
+      stopLoss,
+      takeProfit,
+      comment: IDEA1_COMMENT,
+      magic: IDEA1_MAGIC,
+    };
+    const modes = spec.allowedExpirationModes;
+    if (!modes || modes.includes("SYMBOL_EXPIRATION_SPECIFIED")) {
+      trade.expiration = { type: "ORDER_TIME_SPECIFIED", time: new Date(Date.now() + cfg.limitExpiryMin * 60_000).toISOString() };
+    }
+    if (!isAutoTradeEnabled()) return null;
+    const res = await fetchImpl(`${base}/trade`, {
+      method: "POST",
+      headers: { "auth-token": token, "Content-Type": "application/json", Accept: "application/json" },
+      body: JSON.stringify(trade),
+    });
+    const body = (await res.json().catch(() => ({}))) as { numericCode?: number; stringCode?: string; message?: string; orderId?: string };
+    const okCodes = new Set([0, 10008, 10009, 10010, 10025]);
+    const ok = res.ok && (body.numericCode === undefined || okCodes.has(body.numericCode));
+    return record(
+      {
+        ...base0,
+        action: "limit",
+        symbol,
+        volume: sizing.volume,
+        entry: entryPrice,
+        stopLoss,
+        takeProfit,
+        status: ok ? "placed" : "failed",
+        reason: ok
+          ? `limit order accepted${body.stringCode ? " (" + body.stringCode + ")" : ""}`
+          : `broker rejected order: ${body.stringCode ?? res.status} ${body.message ?? ""}`.trim(),
+        orderId: body.orderId ?? null,
+      },
+      true,
+    );
+  } catch (err) {
+    return record({ ...base0, status: "failed", reason: err instanceof Error ? err.message : "MetaApi error" }, true);
+  }
+}
+
+/** Serialized on the same chain as Option 2 so the two never race on the account. Never throws. */
+export function executeIdea1Trade(req: Idea1OrderRequest): Promise<AutoTradeLogEntry | null> {
+  const run = chain.then(() => executeIdea1Inner(req)).catch((err) => {
+    console.error("idea1 autotrade failed", err);
+    return null;
+  });
+  chain = run;
+  return run;
 }
 
 /** Called by the scanner right after a real trade alert is recorded. Serialized; never throws. */

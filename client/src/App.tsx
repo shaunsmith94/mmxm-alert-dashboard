@@ -72,6 +72,85 @@ function PairCard({
   );
 }
 
+
+type FwdRow = {
+  method: "option2" | "idea1";
+  id: string;
+  alertedAt: number;
+  direction: string;
+  entry: number;
+  sl: number;
+  tp: number;
+  rr: number;
+  status: string;
+  filled: boolean;
+  r: number | null;
+  demoOrder: string | null;
+};
+
+function Idea1Section({ state }: { state: DashboardState | null }) {
+  const idea1 = state?.idea1 as { dailyStopToday?: boolean; records?: unknown[] } | undefined;
+  const rows = ((state?.forwardLog as FwdRow[] | undefined) ?? []).slice().reverse();
+  const sum = (m: FwdRow["method"]) => {
+    const xs = rows.filter((r) => r.method === m);
+    const closed = xs.filter((r) => r.status === "win" || r.status === "loss");
+    return {
+      alerts: xs.length,
+      filled: xs.filter((r) => r.filled).length,
+      wins: closed.filter((r) => r.status === "win").length,
+      losses: closed.filter((r) => r.status === "loss").length,
+      net: closed.reduce((s, r) => s + (r.r ?? 0), 0),
+    };
+  };
+  const t = (sec: number) => new Date(sec * 1000).toLocaleString("en-GB", { timeZone: "Europe/London", day: "2-digit", month: "short", hour: "2-digit", minute: "2-digit" });
+  return (
+    <div>
+      <div className="sub">
+        EUR/USD · 8p min SL · London + NY · 0.618 OTE limit · TP at full DOL (≥ 2.5R) · 1-loss daily stop
+        {idea1?.dailyStopToday ? " · daily stop hit today" : ""}
+      </div>
+      {(["option2", "idea1"] as const).map((m) => {
+        const s = sum(m);
+        return (
+          <div key={m} className="sub">
+            {m === "option2" ? "Option 2" : "Idea 1"}: {s.alerts} alerts · {s.filled} filled · {s.wins}W/{s.losses}L · {s.net >= 0 ? "+" : ""}
+            {s.net.toFixed(2)}R
+          </div>
+        );
+      })}
+      {rows.length === 0 ? (
+        <div className="sub">No forward-test alerts yet.</div>
+      ) : (
+        <div style={{ overflowX: "auto" }}>
+          <table style={{ width: "100%", fontSize: 13 }}>
+            <thead>
+              <tr>
+                <th>Time (UK)</th><th>Method</th><th>Side</th><th>Entry</th><th>SL</th><th>TP</th><th>RR</th><th>Status</th><th>R</th><th>Demo</th>
+              </tr>
+            </thead>
+            <tbody>
+              {rows.slice(0, 100).map((r) => (
+                <tr key={r.method + r.id}>
+                  <td>{t(r.alertedAt)}</td>
+                  <td>{r.method === "option2" ? "Option 2" : "Idea 1"}</td>
+                  <td>{r.direction.toUpperCase()}</td>
+                  <td>{r.entry.toFixed(5)}</td>
+                  <td>{r.sl.toFixed(5)}</td>
+                  <td>{r.tp.toFixed(5)}</td>
+                  <td>1:{r.method === "option2" ? "2" : r.rr.toFixed(1)}</td>
+                  <td>{r.status}</td>
+                  <td>{r.r === null ? "" : r.r.toFixed(2)}</td>
+                  <td>{r.demoOrder ?? ""}</td>
+                </tr>
+              ))}
+            </tbody>
+          </table>
+        </div>
+      )}
+    </div>
+  );
+}
+
 export default function App() {
   const [state, setState] = useState<DashboardState | null>(null);
   const [error, setError] = useState<string | null>(null);
@@ -287,6 +366,11 @@ export default function App() {
             </div>
           ))}
         </div>
+      </section>
+
+      <section className="section">
+        <h2>Idea 1 (demo forward test)</h2>
+        <Idea1Section state={state} />
       </section>
 
       <section className="section">

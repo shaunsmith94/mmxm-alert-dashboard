@@ -169,7 +169,7 @@ describe("demo-only lock", () => {
     expect(res?.status).toBe("refused");
     expect(res?.reason).toMatch(/demo-only lock/);
     expect(tradeCalls(m.calls)).toHaveLength(0);
-    expect(telegram).toHaveBeenCalledWith(expect.stringContaining("REFUSED"));
+    expect(telegram).toHaveBeenCalledWith(expect.stringContaining("Demo auto-trade refused"));
   });
 
   it("places on a demo account", async () => {
@@ -283,7 +283,7 @@ describe("entry decision and orders", () => {
     expect(body.takeProfit).toBe(1.06772);
     expect(body.openPrice).toBeUndefined();
     expect(res?.status).toBe("placed");
-    expect(telegram).toHaveBeenCalledWith(expect.stringContaining("🤖 DEMO AUTO-TRADE PLACED"));
+    expect(telegram).toHaveBeenCalledWith(expect.stringContaining("Auto-placed on demo"));
   });
 
   it("market order when BUY ask is inside the acceptable range", async () => {
@@ -330,7 +330,7 @@ describe("entry decision and orders", () => {
     expect(res?.status).toBe("skipped");
     expect(res?.reason).toBe("price moved past acceptable >=1:2 RR entry range");
     expect(tradeCalls(m.calls)).toHaveLength(0);
-    expect(telegram).toHaveBeenCalledWith(expect.stringContaining("⚠️ DEMO AUTO-TRADE SKIPPED"));
+    expect(telegram).toHaveBeenCalledWith(expect.stringContaining("Demo auto-trade skipped"));
   });
 
   it("skips when BUY price already dropped below the acceptable range", async () => {

@@ -107,9 +107,12 @@ describe("Option 2 gate: 1H 50% EQ rebalance + 15m Turtle Soup", () => {
     const record = src.slice(src.indexOf("async function recordSetup("), src.indexOf("async function recordHeadsUp("));
     // Dedup (seen / seenMoves / shouldEmitAlert) runs before the Option 2 decision, so the alert stream is unchanged.
     expect(record.indexOf("shouldEmitAlert(")).toBeLessThan(record.indexOf("passesOption2Gate(plan)"));
-    expect(record).toContain('const telegram = option2 ? await sendTelegram(message) : "skipped";');
+    expect(record).toContain('const telegram = option2 ? await sendTelegram(telegramText) : "skipped";');
     expect(record).toContain("suppressedByOption2: true");
-    expect(record.indexOf("if (!option2) return;")).toBeLessThan(record.indexOf("executeAutoTrade("));
+    // Auto-trade only runs inside the Option 2 branch (it now runs before the Telegram send so the alert can note it).
+    expect(record.indexOf("if (option2) {")).toBeLessThan(record.indexOf("executeAutoTrade("));
+    expect(record.indexOf("executeAutoTrade(")).toBeLessThan(record.indexOf("const telegram = option2"));
+    expect(record.split("executeAutoTrade(").length - 1).toBe(1);
     // Hidden from alert history and snapshots.
     expect(src).toContain("!a.suppressedByOption2");
   });
