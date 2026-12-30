@@ -111,11 +111,17 @@ export function AutoTradeCard() {
       </div>
       {status && !status.configured && <div className="sub">Not connected (add MetaApi keys)</div>}
       <div className="sub">
-        Option 2: 1H 50% EQ rebalance + 15m Turtle Soup · London and New York only · Asia skipped (22:00–08:00 London)
+        Option 2: 1H 50% EQ rebalance + 15m Turtle Soup · London and New York only · Asia skipped (22:00–08:00 London) · fixed 1:2 TP · limit expiry {status?.limitExpiryMin ?? 30} min
+      </div>
+      <div className="sub">
+        Idea 1: session-open sweep + 5m/15m CISD · 0.618 OTE limit · TP full DOL (min 2.5R) · 8 pip min SL · London 07:30–10:30 &amp; NY 13:30–15:30 UTC · order open until window ends
+      </div>
+      <div className="sub">
+        Portfolio: 1 EUR/USD position at a time (other pending order cancelled on fill) · daily stop after 1 loss halts both methods
       </div>
       {status && (
         <div className="sub">
-          {status.pairs.join(", ")} only · {status.riskPct}% risk · fixed 1:2 TP · limit expiry {status.limitExpiryMin} min ·{" "}
+          {status.pairs.join(", ")} only · {status.riskPct}% risk per trade ·{" "}
           {status.demoOnly ? "demo-only lock ON" : "demo-only lock OFF"}
         </div>
       )}
